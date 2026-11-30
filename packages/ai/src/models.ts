@@ -1085,6 +1085,8 @@ export interface CreateProviderOptions<TApi extends Api = Api> {
 		models: readonly ProviderModel<TApi>[],
 		credential: Credential | undefined,
 	) => readonly ProviderModel<TApi>[];
+	// 这个属性存放的才是真正发起模型请求的函数逻辑，它对应于 api 目录下的各类实现。
+	// 两种取值：单个 API 的 ProviderStreams，或 key 是 API 名、value 是 ProviderStreams 的映射表。
 	/**
 	 * Chat implementation: a single one for all chat models, or a map keyed by
 	 * `model.api` for mixed-API providers. Optional when `images` or
@@ -1106,10 +1108,13 @@ export interface CreateProviderOptions<TApi extends Api = Api> {
  * `api`/`images`/`classifiers` is required; empty maps are rejected.
  */
 export function createProvider<TApi extends Api = Api>(input: CreateProviderOptions<TApi>): Provider<TApi> {
+	// 因为 CreateProviderOptions.api 有 ProviderStreams | Partial<Record<TApi, ProviderStreams>> 两种取值，
+	// 这里检查 input.api 是否为单个 Provider（ProviderStreams 类型），是则为该 ProviderStreams，否则为 undefined。
 	const single =
 		input.api && typeof (input.api as ProviderStreams).stream === "function"
 			? (input.api as ProviderStreams)
 			: undefined;
+	// 这里相当于对 single 取反：single 存在（或 api 缺省）时为 undefined，否则把 api 当作映射表。
 	const byApi = single || !input.api ? undefined : (input.api as Partial<Record<string, ProviderStreams>>);
 	const images = input.images as Partial<Record<string, ProviderImages>> | undefined;
 	const classifiers = input.classifiers as Partial<Record<string, ProviderClassifier>> | undefined;
@@ -1134,6 +1139,8 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		}
 		return merged;
 	};
+	// 情况1：单一 API provider，single 就是唯一的 ProviderStreams，所有 model 共用同一个实现。
+	// 情况2：多 API provider，single 是 undefined，用 model.api（如 "openai-responses"）作为 key 去映射表里查实现。
 	const apiFor = (model: Model<Api>): ProviderStreams | undefined => single ?? byApi?.[model.api];
 
 	const dispatch = (
@@ -1142,6 +1149,7 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		signal?: AbortSignal,
 	): AssistantMessageEventStream => {
 		const streams = apiFor(model);
+		// 容错处理：apiFor 没拿到实现（映射表里没有该 API 的条目）时，构造一个报错的流而不是直接抛异常。
 		if (!streams) {
 			return lazyStream(
 				model,

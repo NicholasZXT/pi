@@ -108,6 +108,18 @@ export function agentLoopContinue(
 	return stream;
 }
 
+/**
+ * pi-agent-core 底层 AgentLoop 的主入口函数。
+ *
+ * 职责：把本次的 prompts 合并进上下文，然后交给 runLoop() 跑完整循环。
+ * @param prompts 本次新增的输入消息
+ * @param context 调用方维护的 AgentContext（含历史消息与工具）
+ * @param config AgentLoopConfig，既有静态配置也有动态回调
+ * @param emit 事件回调，通常对应 agent.ts 里 Agent.processEvents()
+ * @param signal 取消信号
+ * @param streamFn LLM 流式请求函数
+ * @returns 本次调用新增的全部消息
+ */
 export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
@@ -116,13 +128,18 @@ export async function runAgentLoop(
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
 ): Promise<AgentMessage[]> {
+	// 先把工具增删的差量声明成 system message（v1.5.2 新增），得到的才是真正要追加进上下文的那批消息。
 	const initialMessages = declareToolChanges(context, prompts);
+	// newMessages 只记录本次调用新增的消息，最终返回给调用方。
 	const newMessages: AgentMessage[] = [...initialMessages];
+	// currentContext 是完整上下文（历史 + 本次输入），会被一路传给模型。
+	// 它与 newMessages 职责不同，因此不算重复存储消息。
 	const currentContext: AgentContext = {
 		...context,
 		messages: [...context.messages, ...initialMessages],
 	};
 
+	// 这里逐条 await emit，相当于依次触发各生命周期 hook。
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
 	for (const message of initialMessages) {
@@ -130,7 +147,9 @@ export async function runAgentLoop(
 		await emit({ type: "message_end", message });
 	}
 
+	// 实际的 AgentLoop 逻辑在这里。
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn());
+	// 此处 newMessages 已包含本次调用的全部新增消息。
 	return newMessages;
 }
 
@@ -172,6 +191,7 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 async function runLoop(
 	initialContext: AgentContext,
 	newMessages: AgentMessage[],
+	// 看下面的实现，这个配置对象很重要：既有静态配置，也有动态回调。
 	initialConfig: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
@@ -182,15 +202,22 @@ async function runLoop(
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
 	// Check for steering messages at start (user may have typed while waiting)
+	// steering 消息如果有，在进入循环之前就会被取一次。
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
+	// -------------------------------- Agent 双层循环 ----------------------------------------------
+	// 由两层循环构成：
+	// - 外层循环：处理队列里排队等候的 follow-up 消息，不是当前输入，而是补充输入
+	// - 内层循环：处理当前轮次的消息与工具调用，这才是通常意义上的 AgentLoop
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
 
+		// 内层循环处理当前会话 + 工具调用，同时检查 steering 消息。
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
+			// 上一轮已完成时，在这里准备下一轮快照（v1.5.2 的位置；旧版放在轮末）。
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
@@ -217,14 +244,18 @@ async function runLoop(
 			}
 
 			// Process prepared and queued messages before the next assistant response.
+			// pending 消息来自 steering queue：可以看出该队列的消息在调用 LLM 之前就会注入上下文 ----- KEY
 			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
 				await emit({ type: "message_start", message });
 				await emit({ type: "message_end", message });
+				// 同时写入完整上下文与返回值两个数组（前者给模型，后者给调用方）。
 				currentContext.messages.push(message);
 				newMessages.push(message);
 			}
+			// 清空 pending 后，内层 while 循环的判断条件之一被重置。
 			pendingMessages = [];
 
+			// v0.87.0 新增：每次 provider 请求之前都会执行（包括第一次），可以替换 context / model / thinkingLevel。
 			const requestUpdate = await config.prepareRequest?.(
 				{
 					context: currentContext,
@@ -247,10 +278,13 @@ async function runLoop(
 				};
 			}
 
+			// 触发对模型服务的流式请求：只使用 currentContext.messages，不使用 newMessages；
+			// 返回的新消息在这里被追加到 newMessages，方法内部也已同步写入 currentContext。
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
+			// 错误/中止属于硬退出：finishTurn 仍会被调用，但它的 decision 会被忽略，随后直接结束本次 run。
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				lastCompletedTurn = {
 					message,
@@ -270,6 +304,7 @@ async function runLoop(
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
 			if (toolCalls.length > 0) {
+				// 执行工具调用：由 config.toolExecution 决定串行还是并行。
 				// A "length" stop means the output was cut off by the token limit, so
 				// every tool call in the message may carry truncated arguments. Fail
 				// them all instead of executing potentially borked calls.
@@ -280,6 +315,7 @@ async function runLoop(
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
 
+				// 工具结果同样同时写入两个数组。
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
 					newMessages.push(result);
@@ -292,21 +328,26 @@ async function runLoop(
 				context: currentContext,
 				newMessages,
 			};
+			// v1.5.2：finishTurn 取代了旧的 shouldStopAfterTurn，且在 turn_end 之前执行 ---------- KEY
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
 
+			// 返回 { action: "end" } 则本次 run 结束；steering / follow-up 队列保持不变，也不会再调 prepareNextTurn。
 			if (decision?.action === "end") {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
 			explicitContinuation = decision?.action === "continue";
+			// 再检查一次 steering：还有消息或还有工具调用，内层循环继续；否则内层结束。
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
 				explicitContinuation = false;
 			}
 		}
+		// -------------- 内层 while 循环结束 ---------------
 
+		// Agent 即将停止，检查 follow-up 队列。
 		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length > 0) {
@@ -325,6 +366,7 @@ async function runLoop(
 		// No more messages, exit
 		break;
 	}
+	// ---------- 外层 while 循环结束 ----------
 
 	await emit({ type: "agent_end", messages: newMessages });
 }

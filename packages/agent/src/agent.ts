@@ -182,6 +182,8 @@ class PendingMessageQueue {
 type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
+	// Node.js 底层运行时提供的异步生命周期管理设施，提供标准化的信号机制，
+	// 允许在代码任何位置优雅终止正在进行的任务。
 	abortController: AbortController;
 };
 
@@ -190,10 +192,16 @@ type ActiveRun = {
  *
  * `Agent` owns the current transcript, emits lifecycle events, executes tools,
  * and exposes queueing APIs for steering and follow-up messages.
+ *
+ * 这个 Agent 实现（连同底层 agent-loop.ts 里的 runAgentLoop + runLoop）并不复杂，逻辑值得一读。
  */
 export class Agent {
 	private _state: MutableAgentState;
 	private readonly listeners = new Set<(event: AgentEvent, signal: AbortSignal) => Promise<void> | void>();
+
+	// 两个消息队列：
+	// - steeringQueue：AgentLoop 每轮执行之初（调用 LLM 之前）就注入上下文的消息，用于实时干预
+	// - followUpQueue：AgentLoop 执行完、即将停止之前才追加的上下文消息，用于追加任务
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
 
@@ -221,6 +229,12 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
+	/**
+	 * 标识 Agent 当前是否有运行实例，取值变化如下：
+	 * - 初始为 undefined
+	 * - prompt()/continue() 开始执行时，在 runWithLifecycle() 中首次赋值
+	 * - 执行结束后，在 finishRun() 中被重置为 undefined
+	 */
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -274,6 +288,7 @@ export class Agent {
 	 */
 	subscribe(listener: (event: AgentEvent, signal: AbortSignal) => Promise<void> | void): () => void {
 		this.listeners.add(listener);
+		// 注意：subscribe 返回的是一个箭头函数引用，调用它即可实现对当前 listener 的 unsubscribe。
 		return () => this.listeners.delete(listener);
 	}
 
@@ -443,10 +458,13 @@ export class Agent {
 		options: { skipInitialSteeringPoll?: boolean } = {},
 	): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
+			// 实际的 AgentLoop 执行，调用的是 agent-loop.ts 里提供的 runAgentLoop() ---------- KEY
 			await runAgentLoop(
 				messages,
 				this.createContextSnapshot(),
+				// 这里装配了传给 runAgentLoop 的 AgentLoopConfig，这个配置很重要，需要留意 ---------- KEY
 				this.createLoopConfig(options),
+				// emit 回调：各生命周期时间点的 hook 分发入口
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
@@ -473,6 +491,9 @@ export class Agent {
 		};
 	}
 
+	/**
+	 * 组装传给 agent-loop.ts 里 runAgentLoop 的 AgentLoopConfig，需要留意。
+	 */
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
@@ -524,6 +545,7 @@ export class Agent {
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
+		// 只有这里会设置 activeRun ---------- KEY
 		this.activeRun = { promise, resolve: resolvePromise, abortController };
 
 		this._state.isStreaming = true;
@@ -531,6 +553,7 @@ export class Agent {
 		this._state.errorMessage = undefined;
 
 		try {
+			// 传入的 executor 内部会调用 agent-loop.ts 提供的 runAgentLoop() ---------- KEY
 			await executor(abortController.signal);
 		} catch (error) {
 			await this.handleRunFailure(error, abortController.signal.aborted);
@@ -616,6 +639,7 @@ export class Agent {
 		if (!signal) {
 			throw new Error("Agent listener invoked outside active run");
 		}
+		// 按注册顺序依次调用所有 listener（由 subscribe() 注册），并等待它们完成。
 		for (const listener of this.listeners) {
 			await listener(event, signal);
 		}
