@@ -57,6 +57,12 @@ Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and whe
 - For ad-hoc scripts, `write` them to a temp file (e.g. `/tmp`), run, edit if needed, remove when done. Don't embed multi-line scripts in `bash` commands.
 - Never commit unless the user asks.
 
+Learning branches (`*-learn`, for example `v1.5.2-learn`):
+
+- These are personal study branches for source notes and annotations. They are never merged and never opened as PRs.
+- `.husky/pre-commit` is intentionally disabled there: it prints a notice and exits 0. Do not re-enable it on these branches.
+- `npm run check`, changelog entries, and test runs are not required before committing on these branches. The Git rules below still apply.
+
 ## Dependency and Install Security
 
 - Treat npm dep and lockfile changes as reviewed code. Direct registry deps, including internal workspace deps, stay pinned to exact versions.
