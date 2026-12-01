@@ -456,12 +456,6 @@ steering 轮询 → 决定内层是否继续
 
 ---
 
-# Pi-Durable 源码分析
-
-包名：`@earendil-works/pi-durable`。
-
----
-
 # Pi Coding Agent 源码分析
 
 包名：`@earendil-works/pi-coding-agent`。
@@ -473,6 +467,7 @@ steering 轮询 → 决定内层是否继续
 ## 4.2 执行模式
 
 ## 4.3 整体执行流程
+
 
 ---
 
