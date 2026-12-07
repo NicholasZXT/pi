@@ -194,6 +194,8 @@ async function runLoop(
 	// 看下面的实现，这个配置对象很重要：既有静态配置，也有动态回调。
 	initialConfig: AgentLoopConfig,
 	signal: AbortSignal | undefined,
+	// 异步事件回调函数，用于在Agent执行时的特定stage调用外部提供的回调Hook。
+	// 在 Agent 类中是 this.processEvents() 函数
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<void> {
@@ -207,13 +209,14 @@ async function runLoop(
 
 	// -------------------------------- Agent 双层循环 ----------------------------------------------
 	// 由两层循环构成：
-	// - 外层循环：处理队列里排队等候的 follow-up 消息，不是当前输入，而是补充输入
+	// - 外层循环：处理队列里排队等候的 follow-up 消息，不是当前输入，而是排队等候的输入
 	// - 内层循环：处理当前轮次的消息与工具调用，这才是通常意义上的 AgentLoop
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
 
 		// 内层循环处理当前会话 + 工具调用，同时检查 steering 消息。
+		// steering 消息会在处理完工具调用后，马上作为User Message添加到对话，用于及时引导本轮的对话。
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
@@ -256,6 +259,8 @@ async function runLoop(
 			pendingMessages = [];
 
 			// v0.87.0 新增：每次 provider 请求之前都会执行（包括第一次），可以替换 context / model / thinkingLevel。
+			// 这里 ?.() 是可选调用，当 config.prepareRequest 是 null 或 undefined 时，整个表达式直接短路为 undefined，函数不执行。
+			// 当 config.prepareRequest 有值时，后面括号内的两个参数为入参。
 			const requestUpdate = await config.prepareRequest?.(
 				{
 					context: currentContext,
@@ -322,6 +327,7 @@ async function runLoop(
 				}
 			}
 
+			// 工具调用结束，意味着一轮 turn 结束，构造 lastCompletedTurn 快照，并调用 finishTurn 回调。
 			lastCompletedTurn = {
 				message,
 				toolResults,
@@ -332,7 +338,8 @@ async function runLoop(
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
 
-			// 返回 { action: "end" } 则本次 run 结束；steering / follow-up 队列保持不变，也不会再调 prepareNextTurn。
+			// 返回 { action: "end" } 则本次 run 结束；
+			// steering / follow-up 队列保持不变，也不会再调 prepareNextTurn。
 			if (decision?.action === "end") {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;

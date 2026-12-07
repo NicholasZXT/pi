@@ -536,6 +536,7 @@ export class Agent {
 	}
 
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
+		// 这里的 executor 内部执行的就是 runAgentLoop() 函数逻辑，
 		if (this.activeRun) {
 			throw new Error("Agent is already processing.");
 		}

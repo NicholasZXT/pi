@@ -454,7 +454,245 @@ steering 轮询 → 决定内层是否继续
 3. **abort 只在少数检查点判断**（工具执行前、并行批预处理后、工具批结束后）；`streamAssistantResponse` 内部依赖 provider 自行响应 signal。若工具实现不理会 `signal`，abort 无法强制中断。
 4. **`length` 截断导致整批失败**是安全优先的强规则，但批次中"既有完整调用又有截断调用"时偏保守——完整的那一个也被牺牲。
 
-## 2.4 组件细节讨论
+## 2.4 实现细节讨论
+
+### 2.4.1 `declareToolChanges`：工具声明的增量记账
+
+`declareToolChanges`（[`agent-loop.ts:387`](../packages/agent/src/agent-loop.ts:387)）只在两处被调用：`runAgentLoop` 处理首次输入（[`agent-loop.ts:132`](../packages/agent/src/agent-loop.ts:132)），以及内层循环处理 `preparedMessages + pendingMessages`（[`agent-loop.ts:251`](../packages/agent/src/agent-loop.ts:251)）。
+
+它不做任何 provider 适配，只解决一个记账问题：**运行时能执行什么，与转录里已经声明了什么，可能不一致，必须每轮对齐一次。**
+
+#### 2.4.1.1 签名、输入与返回值
+
+```typescript
+function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[]
+```
+
+两个输入都只读：函数不修改 `context`，也不原地修改 `pendingMessages` 中的对象（改写一律通过 `withToolChanges` 生成新对象）。
+
+| 参数 | 类型 | 要求与语义 |
+| --- | --- | --- |
+| `context.messages` | `AgentMessage[]` | **已提交**的转录。折叠它得到模型当前被声明的工具集 `S_c`。 |
+| `context.tools` | `AgentTool[] \| undefined` | 本次 run 可执行的工具（[`agent/types.ts:514`](../packages/agent/src/types.ts:514)）。**缺省按空数组处理**，即"没有工具可执行"——会把转录里已声明的一切都算成删除。 |
+| `pendingMessages` | `AgentMessage[]` | 本批次待追加的消息，**尚未进入** `context.messages`。函数在它之上补一条、或改写其中一条 system message 的工具字段。 |
+
+返回 `AgentMessage[]`，语义是"这一批实际要追加的消息"。调用方拿它去 `emit` 并追加进转录：
+
+- **长度只可能是原长或原长 + 1**，从不丢消息；`user` / `assistant` / `toolResult` 原样透传，保持对象引用。
+- **顺序不变**，新增的 system message 只在没有锚点时插到批次最前面。
+- **无变化时返回同一个数组对象**（`===`），需要改写或插入时返回新数组。调用方无需做深度比较。
+- **幂等**：把返回值再当作 `pendingMessages` 传入，语义结果相同，不会叠加声明。
+
+两处调用点的用法完全一致：
+
+```typescript
+// runAgentLoop：给首次输入补上工具声明
+const initialMessages = declareToolChanges(context, prompts);
+const newMessages: AgentMessage[] = [...initialMessages];
+const currentContext: AgentContext = {
+	...context,
+	messages: [...context.messages, ...initialMessages],
+};
+
+// runLoop：给 prepared + steering 批次补上工具声明
+for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+	await emit({ type: "message_start", message });
+	await emit({ type: "message_end", message });
+	currentContext.messages.push(message);
+	newMessages.push(message);
+}
+```
+
+由此得到一条硬契约：**`pendingMessages` 必须与 `context.messages` 不相交**，追加由调用方负责。若把已提交的消息再当 pending 传入，它会既计入折叠基准、又被追加一次，声明于是重复。另一点值得注意：返回消息里的 `toolsAdded` 已经是 `toToolDeclaration` 归一化后的**声明**，而 `context.tools` 是带 `execute` 的 `AgentTool`——两者类型不同，写回时不能混用。
+
+#### 2.4.1.2 前置背景：请求模型与工具声明的位置
+
+讨论之前先把模型 API 的行为分清，否则容易把三件事混成一件事。
+
+**多轮对话是本地状态。** 默认路径每次请求发送完整历史：`streamAssistantResponse` 把 `context.messages` 经 `convertToLlm`（[`agent-loop.ts:449`](../packages/agent/src/agent-loop.ts:449)）和 `normalizeContext`（[`agent-loop.ts:451`](../packages/agent/src/agent-loop.ts:451)）处理后整体发出，OpenAI Responses 侧还显式 `store: false`（[`openai-responses.ts:372`](../packages/ai/src/api/openai-responses.ts:372)）。
+
+模型 API 内部不保留会话，服务端状态只出现在 Codex 的 WebSocket 续传里——它用 `previous_response_id` 加 delta input（[`openai-codex-responses.ts:1495`](../packages/ai/src/api/openai-codex-responses.ts:1495)），属于连接作用域的传输优化，不是"模型记住了上一轮"。
+
+**KV cache 不是会话状态。** 厂商缓存的是前缀 token，用于加速；它不携带语义。但正因为它按前缀命中，**消息列表头部任何变动都会让缓存全失效**——这条约束贯穿本节所有设计（见 2.4.1.7）。
+
+**工具声明在线上出现的位置因协议而异**，这才是各家真正的差异点：
+
+| 协议 | 工具声明位置 | 能否中途变更 |
+| --- | --- | --- |
+| OpenAI Chat Completions | 请求顶层 `tools` 参数 | 只能整体替换 |
+| OpenAI Chat Completions + Kimi 扩展 | 消息流里 `{ role: "system", tools: [...] }` | 可追加 |
+| OpenAI Responses | 消息流里的 `additional_tools` item | 可追加、可同名替换，不能删除 |
+| Anthropic Messages（`inline-tools` beta） | system message 里的 `tool_addition` / `tool_removal` 块 | 可增可删 |
+| Anthropic Messages（无 beta） | 请求顶层 `tools` 参数，由转录折叠而来 | 只能整体替换 |
+
+因此 `SystemMessage.toolsAdded` / `toolsRemoved`（[`ai/types.ts:569`](../packages/ai/src/types.ts:569)）是 **Pi 本地的结构化表示**，不等于"塞进系统提示词的文本"。
+
+这些消息的 `content` 通常是空字符串，模型看不到"新增了某工具"这句话；只有不支持原生删除的传输方式，才会用文本告知"以下工具不再可用"。
+
+#### 2.4.1.3 三份状态与目标不变量
+
+| 名称 | 来源 | 含义 |
+| --- | --- | --- |
+| 已提交状态 `S_c` | `context.messages` 按序折叠 | 模型**已经被告知**的工具集 |
+| 执行状态 `S_e` | `context.tools` | 运行时**实际能执行**的工具集 |
+| 待处理批次 `P` | 参数 `pendingMessages` | 即将追加、但尚未进入 `context.messages` 的消息 |
+
+`S_e` 是每次 run 开始时的快照（`Agent.createContextSnapshot` 做 `.slice()`，[`agent.ts:487`](../packages/agent/src/agent.ts:487)），所以本次 run 期间外部改动不影响正在跑的循环，下一次 run 才生效。
+
+函数要保证的不变量是：
+
+```text
+fold(S_c + P') = S_e            // P' 为返回值，fold 即 getCurrentTools
+```
+
+四个分支、`baseline` 的构造、`withToolChanges` 的字段省略，全部由这条等式推导而来。
+
+#### 2.4.1.4 前提：工具声明是增量，不是全量
+
+`SystemMessage` 上两个字段语义不同：
+
+- `toolsAdded?: Tool[]` —— **完整定义**（名字、描述、参数 schema）
+- `toolsRemoved?: ToolReference[]` —— 只有 `{ name }`，删除不需要定义
+
+当前工具集由 `getCurrentTools`（[`transcript.ts:58`](../packages/ai/src/utils/transcript.ts:58)）按顺序折叠：
+
+```typescript
+for (const message of messages) {
+	if (!isSystemMessage(message)) continue;
+	for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+	for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
+}
+```
+
+**后声明覆盖先声明**，这条规则决定了后面"必须找最后一条 system message"的做法。
+
+声明之所以存在转录里而不是只留 `context.tools`，有三个实际原因：
+
+1. **持久化与恢复。** 会话文件存的是消息数组；恢复时靠回放重建工具栏（`_restoreToolsFromTranscript`，[`agent-session.ts:1894`](../packages/coding-agent/src/core/agent-session.ts:1894)）。`context.tools` 只在内存，重启即丢。
+2. **分支与压缩的局部性。** 每个分支有自己的工具演化史；压缩估算甚至把 `toolsAdded` 的 JSON 长度计入 token（`compaction.ts:310`），说明它被当作上下文内容而非外部配置。
+3. **延迟加载是对话内事件。** tool search 加载一个工具，必须发生在对话的那个位置，后续轮次才看得到（断言见 [`durable/test/tool-search.test.ts:104`](../packages/durable/test/tool-search.test.ts:104)）。
+
+#### 2.4.1.5 三个步骤与四个分支
+
+**第一步：反向扫描，找最后一个 system message 作为锚点。**
+
+```typescript
+let systemIndex = -1;
+for (let i = pendingMessages.length - 1; i >= 0; i--) {
+	if (pendingMessages[i].role === "system") { systemIndex = i; break; }
+}
+```
+
+不是"随便找一条"。因为折叠是顺序的，只有**最后一条**带工具字段的 system message 能影响最终状态；改前面的会被后面的覆盖。
+
+**第二步：用 `NO_CHANGES` 构造 `baseline`，清空锚点的工具字段。**
+
+```typescript
+const baseline = pending
+	? pendingMessages.map((message, index) =>
+			index === systemIndex ? withToolChanges(pending, NO_CHANGES) : message,
+		)
+	: pendingMessages;
+```
+
+保留 `content` / `sections` / `timestamp`，只抹掉 `toolsAdded` / `toolsRemoved`。原因：锚点上的字段是**尚未提交的意图**，若把它算进基准，差量会被抵消成空。
+
+反例（不清空会坏成什么样）：
+
+```text
+已提交 S0 { prompt, +alpha, +omega }        → fold = [alpha, omega]
+传入  S1 { sections:{skills}, +github_get_issue }
+context.tools = [alpha, omega, github_get_issue]
+```
+
+回放 `S0 + S1` 已等于目标 → 差量为空 → 写回 `S1` 时字段被剥离 → 模型只看到 3 个工具，而工具结果刚告诉它"loaded 1 tool, available from your next call"，自相矛盾。清空后回放得 `[alpha, omega]`，差量为 `+github_get_issue`，声明得以保留。
+
+一句话：**差量必须相对于已提交历史计算，而不是相对于"已提交历史 + 本次意图"。**
+
+**第三步：算差量。**
+
+```typescript
+const changes = getToolStateChanges(
+	getCurrentTools([...context.messages, ...baseline]),
+	(context.tools ?? []).map(toToolDeclaration),
+);
+```
+
+`toToolDeclaration`（[`transcript.ts:123`](../packages/ai/src/utils/transcript.ts:123)）剥掉 `execute` 等运行时字段并对 schema 做 JSON 往返，保证比较稳定；`getToolStateChanges`（[`transcript.ts:150`](../packages/ai/src/utils/transcript.ts:150)）把"定义被修改"判定为"先删后加"，而不是原地更新。
+
+**四个分支：**
+
+| 条件 | 行为 | 位置 |
+| --- | --- | --- |
+| 有锚点，差量空，锚点本身无工具字段 | 原样返回同一数组（保持对象身份） | [`409`](../packages/agent/src/agent-loop.ts:409) |
+| 有锚点，其余情况 | 用差量重写锚点；差量空则**剥离**字段 | [`410`](../packages/agent/src/agent-loop.ts:410) |
+| 无锚点，差量空 | 原样返回（最常见：工具没变） | [`412`](../packages/agent/src/agent-loop.ts:412) |
+| 无锚点，差量非空 | 在 `P` 最前面插一条 `content: ""` 的 system message | [`413`](../packages/agent/src/agent-loop.ts:413) |
+
+第二种分支即"executable set wins"：锚点携带的字段只被当作意图，每次请求前重新裁决一次，所以同一条消息被重复处理不会叠加（幂等）。
+
+`withToolChanges`（[`agent-loop.ts:422`](../packages/agent/src/agent-loop.ts:422)）有三个实现细节：
+
+```typescript
+const { toolsAdded: _added, toolsRemoved: _removed, ...rest } = message;
+return {
+	...rest,
+	...(toolsAdded.length > 0 ? { toolsAdded } : {}),
+	...(toolsRemoved.length > 0 ? { toolsRemoved } : {}),
+};
+```
+
+- **空数组省略键而不是写 `[]`。** 转录会被序列化，`[]` 与缺失语义相同却污染 JSON；下游也有 `'toolsAdded' in message` 型判断。测试用 `toEqual` 精确匹配，`[]` 会失败。
+- **`...rest` 保留 `timestamp`。** 合并时沿用原时间戳（测试断言 `timestamp: 1`），只有新建消息才用 `Date.now()`。
+- **只碰工具字段。** `sections` 是提示词分段（按名覆盖、`null` 删除），由上游 `_preparePromptAndToolLoadout` 用 `diffSystemPromptSections`（[`agent-session.ts:1835`](../packages/coding-agent/src/core/agent-session.ts:1835)）产出，与工具声明并列共存于同一条 system message。
+
+#### 2.4.1.6 示例追踪
+
+初态 `S0 { prompt, +first }`，`S_e` 依次为 `[first]`、`[second]`、`[second]`。
+
+| 轮次 | `context.messages` | `P` | 命中分支 | 返回 |
+| --- | --- | --- | --- | --- |
+| 1 | `[S0]` | `[U1]` | 无锚点，差量空 | `[U1]` |
+| 2 | `[S0, U1, A1]` | `[U2]` | 无锚点，差量 `{+second, -first}` | `[S1{+second,-first}, U2]` |
+| 3 | `[S0, U1, A1, S1, U2, A2]` | `[S2{sections}, U3]` | 锚点 `S2`，差量空 | `[S2{sections}, U3]` |
+
+关键在第三轮：工具没变，但上游塞进来一条 `sections` 补丁。函数**不能**因此再造工具声明，也不能复制 `S2`——直接返回原数组，`sections` 补丁原封不动生效。
+
+若第三轮 `S_e = [second, third]`，则锚点被**原地改写**为 `{ sections:{skills}, +third }`。对比"再插一条"的方案：那会得到 `[S2{sections}, S1'{+third}, U3]`，两条相邻 system message 表达同一件事，消息数增长且留下过期的工具意图。
+
+另需注意插入位置：`findIndex(m => m.role !== "system")`（[`agent-loop.ts:414`](../packages/agent/src/agent-loop.ts:414)）在这一支里**恒为 0**（能走到这里说明 `P` 中无 system message），写成 `findIndex` 是对批次结构的稳健表达，不是暗示存在其他情形。插入落在 `P` 首位，追加后自然位于上一轮 `A` 之后——工具变更属于"从这一刻起生效"，不在转录头部。
+
+#### 2.4.1.7 与 provider 的分层
+
+职责边界很清晰：
+
+- `declareToolChanges`（agent 层）产出 **provider 中立**的差量，签名里没有 model。
+- `pi-ai` 负责把它投影成各家线上格式：`resolveTranscript` / `collapseSystemMessages`（[`transcript.ts:115`](../packages/ai/src/utils/transcript.ts:115)）处理"能否中途插 system message"，`resolveTranscriptTools`（[`transcript.ts:252`](../packages/ai/src/utils/transcript.ts:252)）处理"工具声明放哪、能否增删"。
+
+必须分开的原因是 `prepareRequest` 可以在请求前换 model（[`agent-loop.ts:262`](../packages/agent/src/agent-loop.ts:262)）：agent 层若按某个 provider 的能力生成声明，换路由就错了。声明是意图，不是已编码的 wire format。
+
+两条适配轴彼此正交，其中第二条是 `TranscriptToolSupport`（[`transcript.ts:230`](../packages/ai/src/utils/transcript.ts:230)）：
+
+| 能力 | 含义 | 归属 |
+| --- | --- | --- |
+| `none` | 只有顶层 `tools`，每次必须是完整当前集合 | 多数 OpenAI 兼容端点；Anthropic 不支持 beta 时 |
+| `additions` | 可追加声明，不能删除、不能重定义 | Responses 的 `additional_tools`、tool search；**Kimi 走 Chat Completions 也在此列**（[`openai-completions.ts:1246`](../packages/ai/src/api/openai-completions.ts:1246)） |
+| `changes` | 每个工具（含初始的）就地声明，同名覆盖 | Anthropic `inline-tools` beta 路径（[`anthropic-messages.ts:1664`](../packages/ai/src/api/anthropic-messages.ts:1664)） |
+
+两点澄清：
+
+- **能力划分不是按厂商。** 同一协议可能落在不同能力上，取决于 model compat。
+- **`changes` 的"删除"是模拟的。** 文档明确写着删除在线上不可表达，传输层改用文本告知"不再可用"，声明仍保留（[`transcript.ts:236`](../packages/ai/src/utils/transcript.ts:236)）。只有 Anthropic 的 `tool_removal` 块是真正的 wire 原语。
+
+顺带解释一个看似多余的设计：Anthropic 原生路径会额外声明一个 `__pi_deferred_placeholder__` 假工具（[`anthropic-messages.ts:216`](../packages/ai/src/api/anthropic-messages.ts:216)），注释写明"从首次请求就声明它，能把诱发的隐藏脚手架留在缓存前缀里，实测不这么做会整段 miss"。这是 2.4.1.1 那条"头部变动即全失效"约束的直接产物。
+
+#### 2.4.1.8 边界与取舍
+
+1. **只在批次级合并，不回溯历史。** 已提交的 system message 不会被清理；改变工具集 N 次就留下 N 条声明。长会话的累积由 `collapseSystemMessages` 在不支持中途 system message 的 provider 侧抹平，而非在此处回收。
+2. **`context.tools` 不能直接当 `tools` 参数。** 它带 `execute` / `executionMode` 等运行时字段（[`agent/types.ts:514`](../packages/agent/src/types.ts:514)），必须先过 `toToolDeclaration`；而且"可执行"不等于"该声明"——扩展可以隐藏声明而保留执行能力（[`agent-session.ts:1858`](../packages/coding-agent/src/core/agent-session.ts:1858)）。更根本的是，只发当前集合会丢掉"某工具从第几轮起可用"这一时序信息，并使前缀缓存立即失效。
+3. **锚点字段只是意图，执行集合有最终裁决权。** 对应测试 [`agent.test.ts:247`](../packages/agent/test/agent.test.ts:247)：待处理消息声称 `+second, -first`，但 `S_e` 仍是 `[first]`，最终 `+second` / `-first` 被剥离，只留 `sections`。
+4. **与 `sections`、`tools` 的关系是并列而非嵌套。** 一条 system message 可以同时改提示词分段与工具集，`declareToolChanges` 只负责后者。
+5. **测试锚点：** 增量声明的整体行为见 [`agent.test.ts:164`](../packages/agent/test/agent.test.ts:164)，合并进待处理 system message 见 [`agent.test.ts:212`](../packages/agent/test/agent.test.ts:212)，"执行集合胜出"见 [`agent.test.ts:247`](../packages/agent/test/agent.test.ts:247)。
 
 ---
 
