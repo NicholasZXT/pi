@@ -179,11 +179,16 @@ class PendingMessageQueue {
 	}
 }
 
+/**
+ * Agent 的核心结构，Agent.runWithLifecycle()  围绕它实现所有功能。
+ */
 type ActiveRun = {
+	// 这个Promise本身内部没有逻辑，只是用于维护Agent的单次 run 的完成通知，`waitForIdle()` 将它返回给外部等待者。
 	promise: Promise<void>;
+	// 这个 resolve 持有的是上面 Promise 初始化函数executor()传入的 resolve函数引用，`finishRun()` 调用它，解除等待。
 	resolve: () => void;
 	// Node.js 底层运行时提供的异步生命周期管理设施，提供标准化的信号机制，
-	// 允许在代码任何位置优雅终止正在进行的任务。
+	// 提供统一的取消通知，执行方协作停止。
 	abortController: AbortController;
 };
 
@@ -535,18 +540,26 @@ export class Agent {
 		};
 	}
 
+	// ===============================================================================================
+	/**
+	 * 这个函数是整个Agent的核心：它负责统一管理一次 runAgentLoop 运行的互斥、协作取消、完成等待、失败处理和状态收尾。
+	 * 它围绕着 ActiveRun 来进行设计。
+	 * @param executor 
+	 */
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
 		// 这里的 executor 内部执行的就是 runAgentLoop() 函数逻辑，
 		if (this.activeRun) {
 			throw new Error("Agent is already processing.");
 		}
 
+		// 只有这里会 初始化 ActiveRun 对象 ---------- KEY
 		const abortController = new AbortController();
+		// 这个resolvePromise在创建时只是占位符，用于在下面手动创建 Promise 时，
+		// 在 executor() 函数中通过闭包将 resolve 函数引用保存起来，存入 activeRun 中。
 		let resolvePromise = () => {};
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
-		// 只有这里会设置 activeRun ---------- KEY
 		this.activeRun = { promise, resolve: resolvePromise, abortController };
 
 		this._state.isStreaming = true;
@@ -562,8 +575,10 @@ export class Agent {
 			this.finishRun();
 		}
 	}
+	// ===============================================================================================
 
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
+		// 对于其他异常，手动封装成一个 AgentMessage 对象作为失败消息，对外保持统一
 		const failureMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "" }],
@@ -585,6 +600,8 @@ export class Agent {
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
+		// 这里调用 activeRun 的 resolve 函数，将 activeRun 的 promise 状态置为 fulfilled，
+		// 从而解除外部调用 Agent.waitForIdle() 方法的等待状态。
 		this.activeRun?.resolve();
 		this.activeRun = undefined;
 	}

@@ -1419,6 +1419,337 @@ Pi 的 controller 负责第一件事，模型与工具等接收方负责第二�
 
 ---
 
+### 2.4.5 `runWithLifecycle` 与 `ActiveRun`：一次运行的控制与收尾
+
+`Agent` 是底层循环的有状态封装；[`runWithLifecycle`](../packages/agent/src/agent.ts:538) 则以 `ActiveRun` 为中心，统一管理一次运行的互斥、协作取消、完成等待、失败处理和状态收尾。
+
+理解它需要分清两类工作：底层循环负责执行 Agent，生命周期封装负责管理“这次执行何时开始、如何控制、何时真正结束”。
+
+#### 2.4.5.1 整体定位：为底层循环管理运行生命周期
+
+调用关系如下：
+
+```text
+Agent.prompt()
+  → runPromptMessages()
+    → runWithLifecycle(executor)
+      → executor(signal)
+        → runAgentLoop(...)
+
+Agent.continue()
+  → runContinuation()，或在有排队输入时改走 runPromptMessages()
+    → runWithLifecycle(executor)
+      → 对应的底层入口
+```
+
+`runWithLifecycle` 不判断本次应走普通入口还是 Continue，不处理模型流、工具调度或消息队列；它接收一个执行函数，将具体工作交给该函数完成。
+
+其自身管理的流程是：
+
+```text
+拒绝重复启动
+  → 建立取消与完成通知机制
+  → 标记运行开始
+  → 等待具体执行完成
+  → 处理意外异常
+  → 清理状态，通知等待者
+```
+
+这里的并发控制准确说是**同一个 Agent 的运行互斥与完成同步**：同时只允许一个活动 run，而不是调度多个并发 run。一个 run 内部的工具并行执行仍由底层循环负责。
+
+#### 2.4.5.2 `ActiveRun`：三个字段连接三项运行能力
+
+源码中的结构为：
+
+```typescript
+type ActiveRun = {
+    promise: Promise<void>;
+    resolve: () => void;
+    abortController: AbortController;
+};
+```
+
+| 字段 | 含义 | 使用位置 |
+| --- | --- | --- |
+| `abortController` | 本次 run 的取消控制器。 | `abort()` 发出取消，`signal` 向执行方传递通知；详见 2.4.4。 |
+| `promise` | 本次 run 的完成通知，收尾前保持 pending。 | `waitForIdle()` 将它返回给外部等待者。 |
+| `resolve` | 完成上述 Promise 的函数。 | `finishRun()` 调用它，解除等待。 |
+
+`activeRun` 存在，表示这次运行仍占用 Agent；不存在，表示当前没有活动 run。它不只表示模型正在生成 token：工具执行、准备回调和被等待的事件监听器也属于这个运行期间。
+
+`promise` 不执行 Agent，也不保存模型回答；`resolve` 不负责取消。这三个字段分别解决控制、等待和完成通知的问题。
+
+#### 2.4.5.3 前置基础：手动创建 Promise 的执行机制
+
+**一、Promise 表达未来结果，不自动把代码变成异步。**
+
+Promise 可以是 pending（尚未完成）、fulfilled（成功完成）、rejected（失败完成）。
+
+外部通过 `await` 等待结果：成功时取得值，失败时在等待处抛出失败原因。
+
+但用 Promise 包住一段同步计算，并不会让它到后台线程执行。耗时同步代码仍会阻塞当前 JavaScript 执行；异步能力来自内部使用的异步操作或外部事件。
+
+**二、构造器接收一个 executor，立即同步执行。**
+
+```typescript
+const promise = new Promise<string>((resolve, reject) => {
+    // 用户实现初始化逻辑，在适当时机交付结果。
+});
+```
+
+`new Promise` 只有一个函数参数，即用户编写的 executor。`resolve`、`reject` 是该函数的两个形参；对应的实参是 Promise 内部创建并传入的函数，用户不需要自己实现它们，形参名也可以更换。
+
+创建 Promise 时 executor 立即执行，不是到 await 时才执行。如果 executor 内有耗时同步逻辑，构造过程和后面的代码就会等待它完成。
+
+**三、同步启动操作，不等于同步等待操作结束。**
+
+executor 可以启动异步操作、登记完成回调，然后立即返回。
+
+以文件读取为例：
+
+```typescript
+import { readFile } from "node:fs";
+
+function readText(path: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+        readFile(path, "utf8", (error, text) => {
+            if (error) {
+                reject(error);
+                return;
+            }
+            resolve(text);
+        });
+    });
+}
+```
+
+```text
+调用 readText
+  → executor 同步执行，调用 readFile 并登记回调
+  → readFile 返回，executor 返回
+  → readText 返回尚未完成的 Promise，调用方可以继续
+  → 文件读取完成，运行环境调用已登记的回调
+  → 回调调用 resolve(text) 或 reject(error)
+  → Promise 完成，等待者随后继续
+```
+
+文件读取回调通过闭包保留了 `resolve/reject`，因此 executor 返回后仍能调用它们。
+
+网络请求、子进程退出、数据库回调和用户事件也可以采用这种衔接方式，不局限于定时器。
+
+实际开发中 Node.js 已有 `node:fs/promises`，这里手动封装只为说明机制。
+
+**四、executor 的返回与 Promise 的完成不是同一件事。**
+
+| 操作 | 含义 |
+| --- | --- |
+| `new Promise(...)` 的返回值 | 一个 Promise 对象。 |
+| `executor` 执行 `return value` | 返回值被构造器忽略，不会成为 Promise 结果。 |
+| `resolve(value)`，value 为普通值 | 使 Promise 成功完成，await 得到 value。 |
+| `resolve()` | 成功结果为 undefined，适合只表示完成通知。 |
+| `reject(error)` | 使 Promise 失败，await 抛出 error。 |
+| `executor` 同步抛出异常 | 构造器将该异常转换为 Promise 的失败结果。 |
+
+如果既不调用完成函数，也不抛出异常，Promise 可以一直 pending，即使 executor 早已返回。`reject` 本身不是 throw，也不自动终止回调里的后续代码，因此文件读取示例中明确写了 return。
+
+`resolve` 还可以接收另一个 Promise，此时接续其最终结果，可能成功也可能失败，而非立即成功。
+
+一旦通过首次 resolve/reject 确定处理路径，后续重复调用不能覆盖它。
+
+**五、await 暂停当前异步函数，不阻塞主线程。**
+
+`await promise` 会暂停当前函数的后续步骤，让出执行机会；结果准备好后，再通过微任务恢复执行。
+
+resolve/reject 可以在未来的回调中被调用，但不是它们自身自动在后台异步执行。
+
+因此，即使不 await，executor 的同步耗时工作仍会阻塞；即使 await，等待异步 I/O 也不会因此阻塞整个线程。
+
+**六、通常不使用 async executor 等待已有 Promise。**
+
+语法上可以写 `new Promise(async (resolve, reject) => { ... })`，但 async executor 自己返回的 Promise 会被构造器忽略。如果其中等待的操作失败，内部 Promise 可能失败，外层却一直 pending。这比单纯“理解起来复杂”更值得注意。
+
+如果业务操作已经返回 Promise，通常直接 await、return 或使用 `.then()` 即可，不必再手动包装一层。手动创建 Promise 更适合衔接回调接口，或像 ActiveRun 一样保存完成函数，等待将来的显式通知。
+
+#### 2.4.5.4 源码追踪：`promise` 与 `resolve` 如何建立联系
+
+[`runWithLifecycle`](../packages/agent/src/agent.ts:538) 的初始化代码很短：
+
+```typescript
+const abortController = new AbortController();
+let resolvePromise = () => {};
+const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve;
+});
+this.activeRun = { promise, resolve: resolvePromise, abortController };
+```
+
+**一、空函数只是占位值，不是最后保存的完成逻辑。**
+
+`resolvePromise` 是一个可重新赋值的变量，起初指向什么都不做的函数。创建 Promise 时 executor 同步执行，将它替换成 Promise 内部提供的真正 resolve。
+
+随后写入 `activeRun.resolve` 的，已经是替换后的函数引用：
+
+```text
+resolvePromise → 占位空函数
+  → new Promise 立即调用 executor(resolve, reject)
+  → resolvePromise = resolve，只保存，不调用
+  → activeRun 保存 promise 和对应的 resolve
+  → promise 仍为 pending
+```
+
+这里只接收第一个形参 resolve，没有使用 reject，因为这个 Promise 只通知“运行已经收尾”，并不交付业务成功或失败结果。
+
+**二、闭包保存函数，Promise 内部建立关联。**
+
+executor 通过闭包访问外层变量 resolvePromise，将内部提供的完成函数保存出来。resolve 与 promise 的联系由 Promise 机制建立；赋值语句只是将这条完成通道暴露到外部。
+
+文件读取示例将 resolve 保留在完成回调的闭包里；这里则先保存到局部变量，再保存到 Agent 的 activeRun 对象里，供另一个方法 `finishRun` 调用。两者都允许在 executor 返回后完成 Promise。
+
+**三、两个 executor 只是同名，不是同一函数。**
+
+| executor | 执行内容 |
+| --- | --- |
+| `new Promise((resolve) => { ... })` 的回调 | 取得并保存完成函数，没有启动 Agent，也没有等待 Agent。 |
+| `runWithLifecycle(executor)` 的参数 | 调用 `runAgentLoop` 或 `runAgentLoopContinue`，执行真正的运行。 |
+
+完成通知的 Promise 与底层执行函数返回的 Promise 是两个不同对象：前者在 finishRun 中手动完成，后者由 await executor(signal) 等待。它们通过生命周期代码衔接，不是自动关联。
+
+#### 2.4.5.5 `runWithLifecycle` 的执行路径
+
+**一、先拒绝并发启动，再登记本次运行。**
+
+```typescript
+if (this.activeRun) {
+    throw new Error("Agent is already processing.");
+}
+```
+
+例如第一次 prompt 正在等待网络，第二次 prompt 被调用，会发现 activeRun 已存在而拒绝启动，防止两个 run 同时更新同一 Agent 的状态。运行期间的新输入应使用 steering 或 follow-up 队列。
+
+检查和登记之间没有 await，执行器启动前 activeRun 就已保存；这保证回调和外部控制方法能看到当前运行。检查位于 try 外部，第二次调用被拒绝时不会进入 finally，误清理第一次运行的状态。prompt、continue 等公共入口也有各自的提前检查。
+
+**二、初始化运行状态，不清空会话。**
+
+```typescript
+this._state.isStreaming = true;
+this._state.streamingMessage = undefined;
+this._state.errorMessage = undefined;
+```
+
+isStreaming 覆盖整个 run，包括工具执行和监听器等待，不只是模型输出 token 的阶段。这里清除旧流式显示和错误状态，但不清空消息历史和两个队列，所以新 run 不等于空白新会话。
+
+**三、具体执行、失败处理和收尾共享一个框架。**
+
+```typescript
+try {
+    await executor(abortController.signal);
+} catch (error) {
+    await this.handleRunFailure(error, abortController.signal.aborted);
+} finally {
+    this.finishRun();
+}
+```
+
+executor 决定执行什么；生命周期框架负责传入信号、等待执行，并统一处理意外异常和释放运行占用。具体的请求、工具以及消息事件仍在底层循环中处理。
+
+#### 2.4.5.6 完成边界：`finishRun` 与 `waitForIdle`
+
+**一、`waitForIdle` 返回可等待对象，不直接读取 Promise 状态。**
+
+```typescript
+waitForIdle(): Promise<void> {
+    return this.activeRun?.promise ?? Promise.resolve();
+}
+```
+
+有活动 run 时返回它的完成通知；没有时返回已完成的 Promise。外部通过 await 等待即可，不需要轮询状态。
+
+启动方可以直接 await agent.prompt(...)，但其他代码未必持有那次调用的 Promise。例如单独处理停止操作的代码，只持有 agent，也可以调用 abort() 后 waitForIdle()。
+
+多个调用方可以同时等待同一个 activeRun.promise。finishRun 调用一次 resolve，就能让这些等待者随后继续。该 Promise 没有业务失败的 reject 路径，因此完成只表示运行已结束，不表示任务成功；结果应从消息、事件和错误状态中判断。
+
+**二、`finishRun` 完成状态清理与通知。**
+
+源码：[`finishRun`](../packages/agent/src/agent.ts:584)。
+
+```typescript
+this._state.isStreaming = false;
+this._state.streamingMessage = undefined;
+this._state.pendingToolCalls = new Set<string>();
+this.activeRun?.resolve();
+this.activeRun = undefined;
+```
+
+代码先 resolve，再清除 activeRun，但等待者不会在两行之间插入执行：Promise 后续处理通过微任务运行，届时这段同步清理已经完成。
+
+它保留历史消息与本次错误状态，也没有自动清空消息队列；主要释放本次运行的临时状态和占用。
+
+**三、`agent_end` 监听器仍属于运行期间。**
+
+[`processEvents`](../packages/agent/src/agent.ts:599) 按注册顺序 await 每个 listener，因此正常完成路径是：
+
+```text
+底层发出 agent_end
+  → 更新事件对应状态
+  → 等待 agent_end 的全部监听器
+  → 底层调用及 executor 完成
+  → finally / finishRun
+  → Agent 空闲，完成通知解除等待
+```
+
+这避免上一轮的异步监听器还在保存数据，下一轮就已经开始。因而不能在当前 run 的监听器中 await agent.waitForIdle()：运行等待监听器返回，监听器又等待运行结束，会形成相互等待。
+
+waitForIdle 等待的是调用时取得的那次运行，不负责持续监控未来是否又启动了新的 run。
+
+#### 2.4.5.7 失败、取消与设计边界
+
+**一、协议内失败与直接抛出的异常走不同路径。**
+
+| 失败方式 | 处理路径 |
+| --- | --- |
+| 模型流返回 stopReason 为 error 或 aborted 的 assistant | 底层循环正常发出结束事件并返回，通常不进入外层 catch。 |
+| 配置回调、事件监听器等直接抛错，导致 executor reject | 进入 runWithLifecycle 的 catch，由 handleRunFailure 尝试补发失败事件。 |
+
+[`handleRunFailure`](../packages/agent/src/agent.ts:566) **合成失败 assistant message**，按 signal 是否已取消选择 aborted 或 error，然后依次通过 processEvents 发送 message_start、message_end、turn_end、agent_end。
+
+**这使状态更新和外部订阅者尽量通过原有事件通道观察失败**。
+
+失败处理不是对任意异常都能补齐事件的保证：若监听器在这条路径中再次抛错，异常仍可向外传播；finally 仍会清理运行状态。
+
+正常完成失败处理时，原始异常不会再次抛出，所以 prompt 正常返回也不能单独证明业务成功。
+
+**二、取消通知与完成通知分开。**
+
+abortController 表达“请停止本次运行”；promise/resolve 表达“本次运行已经收尾”。abort 不等于 resolve，取消后仍可能要等待模型、工具与监听器完成。
+
+在接收方正常响应取消且事件处理完成的情况下，一条完整轨迹是：
+
+```text
+调用 prompt，进入 runWithLifecycle
+  → 创建 ActiveRun，标记正在运行
+  → executor 开始执行底层循环
+
+外部调用 abort()
+  → controller 发出取消通知
+外部 await waitForIdle()
+  → 等待 activeRun.promise
+
+执行方响应 signal，完成工具或模型的取消处理
+  → 循环及事件监听器收尾
+  → executor 返回
+  → finally 调用 finishRun
+  → 清理状态，调用 resolve，清除 activeRun
+  → 等待者继续执行
+```
+
+**三、生命周期封装不承担业务恢复。**
+
+它不自动重试、不回滚工具副作用，也不保存上次循环的执行位置。
+
+如果底层操作不响应取消或永不返回，生命周期代码无法强制结束等待。其职责是在执行能够完成或失败返回时，统一控制和释放一次 run 的运行状态。
+
+---
+
 # Pi Coding Agent 源码分析
 
 包名：`@earendil-works/pi-coding-agent`。
