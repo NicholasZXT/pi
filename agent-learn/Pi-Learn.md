@@ -249,210 +249,338 @@ Agent.prompt(input, images)                        [agent.ts:397]
 
 ## 2.2 整体设计思路和架构
 
-### 2.2.1 模块结构：协议、内核与封装
+本节回答“各部分负责什么，为什么这样划分”；2.3 按一次运行的顺序串起实现，2.4 则保留工具声明、轮次回调、取消机制与运行生命周期的专题详解。
+
+### 2.2.1 分层与调用关系
 
 ```text
-pi-ai 协议层        Message · Tool · AssistantMessageEventStream · TranscriptContext
-                        ▲                                    ▲
-        ┌───────────────┘                                    └──────────────┐
-   pi-agent-core                                                      pi-durable
-   ├─ runAgentLoop   内核，可被绕过                                    自己的 run loop
-   └─ Agent          可选封装：持有状态、队列、事件订阅
-        ▲
-   coding-agent
+宿主应用，例如 coding-agent
+  → Agent：状态、消息队列、事件订阅、运行控制
+    → runAgentLoop / runAgentLoopContinue
+      → runLoop：轮次与工具调度
+        → 注入的 streamFn：模型请求出口
+
+pi-ai：提供上述各层使用的模型、消息、工具声明与流事件协议
 ```
 
-**层级只有三层，前两层都可以绕过。**
+`Agent` 是便利封装，不是低层循环的必需依赖。宿主可以直接调用两个 run 入口，自己保存消息、实现队列回调和处理事件；`agentLoop()` / `agentLoopContinue()` 则将这两个入口包装为 `EventStream`。这些 API 由包入口导出，见 2.1。
 
-- **`pi-ai` 协议**是唯一必需的：`Message` / `Tool` / `AssistantMessageEventStream` / `TranscriptContext`，不含任何 agent 语义。
-- **`runAgentLoop`** 是内核，但它是公开导出（`index.ts` 的 `export * from "./agent-loop.ts"`），可以直接使用而不经 `Agent`；`agentLoop()` 只是它的流式适配器；`pi-durable` 更进一步，连它也不使用。
-- **`Agent`** 只是其中一种封装，提供状态、队列与事件订阅。`coding-agent` 走这条路径。
+包内的主要依赖方向是 `agent.ts → agent-loop.ts`，二者使用 `types.ts` 的契约和 `pi-ai` 的协议；底层循环不导入 `Agent`。因此，“循环怎么执行”和“调用方怎样保存、展示、控制这次执行”可以分别实现。
 
-包内依赖严格单向无环：`agent.ts → agent-loop.ts → types.ts → pi-ai`。`types.ts` 不 import 本包任何文件，`agent-loop.ts` 也不认识 `agent.ts`。
+`streamFn` 也由外部注入，包不必为了运行循环而加载某个内置模型目录或固定 provider。宿主可通过 `setDefaultStreamFn` 安装兜底实现；未显式传入且未安装默认实现时，`getDefaultStreamFn()` 抛错。这个默认值是模块级配置，不是会话历史或运行恢复状态。
 
-唯一实质的边界是**状态所有权**：只有 `Agent` 持有 transcript、两个消息队列与 `activeRun`；内核不持有任何运行期状态，其 `context` 由调用方传入、`newMessages` 由返回值带出。全包只有一处模块级可变状态——`stream-fn.ts` 的 `let defaultStreamFn`；其余模块级常量（`EMPTY_USAGE`、`DEFAULT_MODEL`、`NO_CHANGES`）均为只读。
+### 2.2.2 状态所有权：Agent、循环与宿主分别保存什么
 
-### 2.2.2 核心设计原则
+| 层次 | 保存或维护的数据 | 生命周期 |
+| --- | --- | --- |
+| `Agent` 实例 | 消息历史、工具实现、模型与思考等级；两个输入队列；订阅者；`ActiveRun`；流式显示与错误状态。 | 随实例存在，可经历多次 run。 |
+| 底层循环 | 当前上下文与配置、上一轮完成信息、待注入消息、续跑标记、本次新增消息。 | 服务于本次 run，通过参数、局部变量和返回值衔接。 |
+| 上层宿主 | 持久会话、分支、压缩记录、权限和模型路由等应用策略。 | 由宿主决定，可能跨进程保存。 |
 
-**1. 无状态内核 + 有状态外壳。** `agent-loop.ts` 不持有任何运行期状态，同样输入不一定得到同样事件序列（因为 `streamFn` 与工具执行有 IO 副作用），但它不知道"上一次运行"发生了什么；状态全部收敛到 `Agent`。两个测试文件互不依赖——`agent-loop.test.ts` 不构造 `Agent`，`agent.test.ts` 不碰 `runLoop`——正是这条边界干净的证据。
+所谓“无状态循环内核”，是指底层不自行保存跨 run 的实例状态，下一次调用需要重新传入起点；不是说它没有运行状态，也不是说它是纯函数。循环会修改消息数组、替换上下文，并调用具有 I/O 副作用的模型和工具。
 
-**2. transcript 是唯一事实源。** 系统提示词与工具声明**本身就是消息**，不是与 `messages` 并列的请求字段。`AgentState.systemPrompt` 因此是 `readonly` 的，注释写明"要改 prompt 就追加一条 system message"。这条决策传导出四个结果：
+通过 `Agent` 启动时，`createContextSnapshot()` 复制 messages、tools 的顶层数组；状态 setter 也复制被赋入的数组。这样可以避免数组本身直接共用，但消息和工具对象仍可能共享引用，不是深拷贝或不可变快照。
 
-- **`StreamFn` 收 `TranscriptContext` 而非 `Context`。** `pi-ai` 用 `unique symbol` brand 区分两者，只有 `normalizeContext()` 能产出前者，想在请求时绕过消息直接塞 prompt 在类型层面就不成立。
-- **工具变更变成可回放的消息。** `declareToolChanges()`（[`agent-loop.ts:384`](../packages/agent/src/agent-loop.ts:384)）把差量写成带 `toolsAdded` / `toolsRemoved` 的 system message，`pi-ai` 的 `getCurrentTools()` 按序 replay 得到当前工具集。
-- **`reset()` 只能回到基线。** 它保留重放出的那条 system message 而非清空，因为清空等于丢弃人格设定。
-- **持久化天然可行。** 拿到消息序列即可重建完整对话状态，所以 `pi-durable` 能直接消费 transcript 落盘，不需要 `pi-agent-core` 暴露内部状态。
+因此，运行中替换 `agent.state.messages` 不会自动替换循环手中的数组；但宿主回调可以主动重新读取 Agent 或会话状态，并通过返回值刷新运行上下文。需要区分“自动同步”与“显式刷新”。
 
-代价是工具集每变一次就多一条 system message，长会话会累积（`pi-ai` 侧用 `collapseSystemMessages()` 为不接受中途 system message 的 API 折叠）。
+### 2.2.3 消息历史与工具执行能力
 
-**3. 控制反转：环境依赖全部做成回调。** `runLoop` 不认识外部世界，凡"只有调用方才知道的事"都是 `AgentLoopConfig` 上的函数：
+Pi 将系统提示词与工具声明保存在 system 消息中。
 
-| 需求                   | 回调                                              | 不这么做会怎样                 |
-| ---------------------- | ------------------------------------------------- | ------------------------------ |
-| 自定义消息 → LLM 消息 | `convertToLlm`                                  | 核心必须认识应用的 UI 消息类型 |
-| 裁剪 / 压缩上下文      | `transformContext`                              | 核心必须知道 token 预算        |
-| 短时 OAuth token       | `getApiKey`                                     | 核心必须知道认证体系           |
-| 中途插话 / 收尾追加    | `getSteeringMessages` / `getFollowUpMessages` | 核心必须内置队列               |
-| 权限 / 审计            | `beforeToolCall` / `afterToolCall`            | 核心必须知道策略               |
-| 会话重建               | `prepareRequest` / `prepareNextTurn`          | 核心必须知道存储               |
+按序重放这些消息，可以得到当前提示词和工具声明；`AgentState.systemPrompt` 因此是只读 getter，修改提示词应通过消息表达。
 
-配套契约很严格：这些回调**一律不得抛错或返回 rejected promise**，必须给出安全兜底。原因是 `agentLoop()` 用 `.then()` 收尾，拒绝会让 `stream.end()` 不执行、事件静默丢失。这是"以文档契约替代 try/catch"的选择，代价是违约时表现为静默失败而非明确异常。
+但消息历史不是整个运行环境的唯一来源：
 
-**4. 事件驱动，状态靠投影收敛。** 循环不直接改 `Agent` 的状态，只通过 `emit` 发出 `AgentEvent`；`processEvents` 负责 reduce 状态并按注册顺序 `await` 每个 listener（慢 listener 会阻塞循环，这是刻意的，换来"`agent_end` 的 listener 全部完成才算 idle"）。三个配套手法：
+```text
+消息历史：对话内容、提示词、工具声明及其变化
+context.tools：实际能执行的工具，包括 execute 等实现
+运行配置：模型、思考等级和请求选项
+队列与 ActiveRun：尚未注入的输入和当前运行控制
+```
 
-- **不可变快照**：`set tools` / `set messages` 都 `.slice()`，`pendingToolCalls` 每次 `new Set(old)` 再增删。
-- **投影而非共享数组**：`_state.messages` 不是 `runLoop` 的 `currentContext.messages`，后者是运行期局部变量。运行中改 `agent.state.messages` 影响不到正在跑的循环。
-- **`activeRun` 单飞锁**：唯一赋值点在 `runWithLifecycle`，`prompt` / `continue` / `reset` 都先检查它；并发提交走 `steer()` / `followUp()` 队列。
+例如历史仍声明 read、write，当前运行时只有 read、search，`declareToolChanges` 就以当前可执行集合为目标，准备移除 write、添加 search 的 system 声明。它可以复用待追加的 system 消息，不一定每次都新建一条。详细背景和算法见 2.4.1。
 
-**5. 传输层可替换。** 包不依赖模型目录或兼容层，`streamFn` 由外部注入；`getDefaultStreamFn()` 未配置时直接抛错，`coding-agent` 在模块顶层 `setDefaultStreamFn(streamSimple)` 兜底老扩展。
+这种表示保留工具变化的位置，支持声明重放，也给协议适配与前缀复用留下条件。它不能从序列化消息恢复 execute 函数，后者仍需宿主提供。`collapseSystemMessages` 为特定请求格式折叠消息，也不会清理本地历史。
 
-### 2.2.3 pi-agent-core 与 pi-durable 的关系
+`Agent.reset()` 使用重放结果保留当前提示词与工具声明基线，清除普通对话和队列；这里的基线是当前 system 状态，不是必然回到构造时的初始配置。
 
-v0.80.3 的 `AgentHarness` 在 1.0.0 被整体移出，其位置由独立包 `pi-durable` 承接。关键事实是：**`pi-durable` 不依赖 `pi-agent-core`**（其 `package.json` 的 dependencies 中没有它）。
+### 2.2.4 可替换的策略与执行出口
 
-两者只共享 `pi-ai` 的模型与消息协议，控制流各自实现：
+循环定义执行步骤，宿主通过配置提供策略。
 
-- `pi-agent-core`：`runAgentLoop` 只通过 `emit` 向外通知，状态在内存里。
-- `pi-durable`：在 [`generation.ts:747`](../packages/durable/src/harness/generation.ts:747) 直接 `runtime.models.streamSimple(...)` 并自行 `for await` 迭代事件。
+这种将具体策略交给调用方的方式称为控制反转：例如循环知道何时准备请求，但不内置会话存储或压缩策略。
 
-原因在于粒度：durable 需要在"provider 返回 → 工具执行 → 结果落盘"的每个点插入一次 commit，而 `emit` 只是通知，不是可中断的检查点。因此两者是**并列关系**，共享协议而不共享控制流。
+| 接口 | 宿主负责的事情 |
+| --- | --- |
+| `convertToLlm`、`transformContext` | 转换自定义消息、选择或整理本次请求上下文。 |
+| `prepareNextTurn`、`prepareRequest` | 轮间准备、上下文刷新、实际模型选择与思考等级更新。 |
+| `finishTurn` | 根据完成结果决定结束、继续，或保留默认调度。 |
+| `getSteeringMessages`、`getFollowUpMessages` | 提供在不同时间点注入的排队输入。 |
+| `beforeToolCall`、`afterToolCall` | 阻止调用、审计和调整工具结果。 |
+| `getApiKey` | 按请求解析凭据，例如会过期的 token。 |
+| `streamFn` | 实际发起模型请求，并产生统一的 assistant 流事件。 |
+| `emit` | 将循环事件交给宿主；使用 Agent 时接入 `processEvents`。 |
 
-据此，`pi-agent-core` 的定位是**内存态 Agent 的参考实现**：进程存活期间够用，崩溃即丢；需要恢复的场景走 `pi-durable`。
+`onPayload`、`onResponse`、`onProviderStreamEvent` 属于传给 provider 的请求选项，不由 Agent 循环直接调用。`onPayload` 可以检查或替换请求体；后两者用于观察响应信息和原始流事件，不能将三者笼统称为只读回调。
+
+`emit` 是事件通道，不是所有数据的唯一出口：底层入口还返回本次新增消息，循环也会修改运行数据。使用 Agent 时，事件负责将这些执行结果同步到实例状态，而不是靠返回后再次批量追加历史。
+
+异常处理按接口区分。部分转换和取消息回调明确要求不抛错；工具流程会把部分异常转换为错误结果；轮次回调或监听器抛错则可能中断低层事件链，由 Agent 外层尝试处理。不能概括为所有回调都以同一种方式处理异常。
+
+### 2.2.5 一次运行的控制与完成边界
+
+`ActiveRun` 将本次运行的三个能力放在一起：controller 发出取消通知，promise 允许外部等待，resolve 在收尾时解除等待。`runWithLifecycle()` 负责建立这个对象、拒绝重复启动、等待执行、处理异常，并在 finally 中清理运行状态。
+
+同一个 Agent 同时只允许一个活动 run，额外输入进入 steering 或 follow-up 队列。取消是协作通知，不是强制中断；完成等待则必须覆盖执行方与事件监听器的收尾。
+
+```text
+循环发出 agent_end
+  → processEvents 更新状态并等待监听器
+  → 底层调用返回
+  → runWithLifecycle 的 finally / finishRun
+  → 清理 ActiveRun，解除 waitForIdle 的等待
+```
+
+因此 `agent_end` 是循环的结束事件，不代表监听器已经完成，也不代表 Agent 当场空闲。状态更新和完成边界的执行细节见 2.3.6、2.3.7；取消与 Promise 机制分别见 2.4.4、2.4.5。
+
+### 2.2.6 与 pi-durable 的关系及能力边界
+
+`pi-durable` 的包依赖中没有 `pi-agent-core`。两者使用 `pi-ai` 的模型与消息协议，但分别实现运行控制；durable 不是在 Agent 外面简单增加一层存储。旧版 AgentHarness 移出后的迁移背景见 0.3。
+
+`pi-agent-core` 本身主要管理内存中的运行数据，没有提供持久执行和崩溃恢复保证。宿主仍可以在被 await 的事件监听器中保存消息，事件接口并不排斥持久化。
+
+需要区分两种恢复：保存历史后重新发起一次模型请求，与精确处理进程中断时已经开始、但结果未知的工具操作。前者可以围绕 core 实现；后者还需要工具副作用、持久化提交与恢复策略等机制，不能仅凭消息落盘就认为已经解决。
 
 ---
 
 ## 2.3 基本 Agent 循环实现逻辑
 
-### 2.3.1 循环骨架：双层 + 五个局部变量
+本节按一次运行串起 `agent.ts` 与 `agent-loop.ts`。
 
-`runLoop`（[`agent-loop.ts:191`](../packages/agent/src/agent-loop.ts:191)）用五个变量决定走向，它们**全是函数局部变量**，没有任何一个挂在对象上：
+先明确执行单位和数据，再看入口、单轮、双层调度与最终收尾；各机制的背景与完整展开仍见 2.4。
 
-| 变量                     | 初值 / 重置时机                 | 含义                                                                    |
-| ------------------------ | ------------------------------- | ----------------------------------------------------------------------- |
-| `currentContext`       | `initialContext`              | 运行期上下文；`prepareRequest` / `prepareNextTurn` 可整体替换       |
-| `config`               | `initialConfig`               | 运行期配置；同上可被替换                                                |
-| `hasMoreToolCalls`     | 每个外层迭代开始重置为 `true` | 内层是否还有活干；每轮由工具批次的 `terminate` 取反                   |
-| `pendingMessages`      | 进循环前先拉一次 steering       | 待注入消息，可能来自 steering，也可能来自外层的 follow-up               |
-| `explicitContinuation` | `false`                       | `finishTurn` 返回 `{ action: "continue" }` 时记录的"再请求一次"意图 |
+### 2.3.1 执行单位与关键数据
+
+| 单位 | 含义 |
+| --- | --- |
+| message | 一条 system、user、assistant、toolResult 或应用自定义消息。 |
+| 工具批次 | 一条 assistant 消息请求的全部工具调用。 |
+| turn | 一次 assistant 响应，加上该响应触发的工具处理与结果；没有工具也构成一轮。 |
+| run | 一次底层入口调用，可以包含多个 turn；通过 Agent 调用时由同一次运行生命周期包围。 |
+
+例如“读取文件并总结”通常包含两个 turn：第一轮模型要求 read 并取得结果，第二轮模型根据结果输出总结。同一轮请求两个工具，不会因此变成两个 turn。
+
+还要区分三份消息数据：
+
+| 数据 | 用途 | 更新方式 |
+| --- | --- | --- |
+| `Agent.state.messages` | Agent 对外提供的已结束消息历史。 | `processEvents` 收到 message_end 时追加；宿主也可显式替换。 |
+| `currentContext.messages` | 当前运行上下文，供后续请求转换使用。 | 循环追加输入和结果，流式期间更新 partial；回调可替换上下文。 |
+| `newMessages` | 本次 run 新增消息的累计列表。 | 普通入口含本次输入，Continue 从空列表开始；之后累计新增消息，最终返回。 |
+
+数组不同不代表其中的消息对象互不共享。请求前还可能转换、裁剪或替换上下文，不能将运行上下文直接等同于最终网络请求体。
+
+### 2.3.2 入口初始化：新输入与 Continue
+
+`Agent.prompt()` 先将字符串等输入规范化为消息，再经 `runWithLifecycle` 调用 `runAgentLoop`；已有输入需要接续时，可经对应路径调用 `runAgentLoopContinue`。
+
+| 入口 | 初始化行为 |
+| --- | --- |
+| `runAgentLoop` | 对 prompts 准备工具差量，建立“历史 + 初始消息”的新数组；发出 agent_start、turn_start 和初始消息事件。 |
+| `runAgentLoopContinue` | 校验历史非空且不以 assistant 收尾；newMessages 为空，浅拷贝上下文对象；发出 agent_start、turn_start，不重发历史消息事件。 |
+
+两者进入同一个 `runLoop`，都开启新的 run，不恢复上次调用的局部变量。Continue 初始仍共享传入的消息数组；Agent 在调用前已复制顶层数组，直接使用低层 API 则需要留意这个差异。完整对比见 2.4.3。
+
+进入 runLoop 后，先读取一次 steering；第一次模型请求前仍会处理这批消息并对齐工具声明。因此 Continue 虽不追加初始 prompt，也可能新增工具声明或队列消息。
+
+### 2.3.3 单个 turn 的执行路径
+
+**一、首次 turn：入口已发出 turn_start。**
 
 ```text
-while (true)                                     ← 外层：处理 follow-up
+普通入口先处理初始输入；Continue 使用现有历史
+  → runLoop 处理 pending 消息与工具声明
+  → prepareRequest
+  → streamAssistantResponse，取得最终 assistant
+  → 非 error/aborted 时，处理该消息中的工具批次
+  → 追加工具结果，构造完成轮次信息
+  → finishTurn
+  → turn_end
+```
+
+**二、后续 turn：确定继续后，先进行轮间准备。**
+
+```text
+prepareNextTurn(上一轮完成信息)
+  → 应用返回的 context / model / thinkingLevel，取得 preparedMessages
+  → pending 为空时补读 steering
+  → turn_start
+  → 对 preparedMessages + pendingMessages 准备工具声明
+  → 发送消息事件并追加消息
+  → prepareRequest
+  → 模型响应、工具处理、finishTurn、turn_end
+```
+
+`prepareNextTurn` 不在首次 turn 调用，也不会自己促成下一轮；只有调度决定继续才进入。补读 steering 是为了接收准备期间排入的消息，已有 pending 时不重复读取，以免 one-at-a-time 模式在同一轮多取消息。
+
+`prepareRequest` 在本轮消息已追加后执行，包括首次请求；它可以基于完整输入刷新上下文或选择模型。若它替换了上下文，本次请求前不会再自动执行一次工具声明对齐。三个回调的输入、返回值和宿主示例见 2.4.2。
+
+`lastCompletedTurn` 保存的是完成轮次信息，其中 context 和 newMessages 是引用，不是冻结的定稿快照。后续迭代的准备还发生在 turn_start 之前，因此事件边界与内层迭代的起点不完全重合。
+
+### 2.3.4 双层循环与续跑决策
+
+[`runLoop`](../packages/agent/src/agent-loop.ts:191) 使用以下关键状态：
+
+| 变量 | 含义 |
+| --- | --- |
+| `currentContext` | 当前运行上下文，可被两个准备回调整体替换。 |
+| `config` | 当前运行配置；回调返回值可更新其中的模型与思考等级。 |
+| `lastCompletedTurn` | 上一轮完成信息；首次为 undefined，后续用于 prepareNextTurn。 |
+| `pendingMessages` | 即将注入的消息，来自 steering 或外层选中的 follow-up。 |
+| `hasMoreToolCalls` | 外层开始时设为 true，确保进入请求；每轮先设 false，有工具批次时再取 !terminate。 |
+| `explicitContinuation` | finishTurn 是否要求下一次请求；若已有自然续跑来源，则不额外增加请求。 |
+
+`hasMoreToolCalls` 这个名称不能理解为始终存在“尚未执行的工具”：第一次为 true 时还没有模型响应；批次处理后，它表示是否因工具结果默认续跑。
+
+**一、双层结构负责不同的调度阶段。**
+
+```text
+首次读取 steering
+while true：
   hasMoreToolCalls = true
-  while (hasMoreToolCalls || pendingMessages.length > 0)   ← 内层：处理 turn
-      若上轮已完成：prepareNextTurn（可能替换 context / model / reasoning）
-      若上轮已完成且 pending 为空：补拉一次 steering
-      若上轮已完成：emit turn_start
-      注入 prepared + pending（经 declareToolChanges）→ message_start / message_end
-      prepareRequest
-      streamAssistantResponse → 追加 assistant 消息
-      ├ stopReason 为 error / aborted → finishTurn → turn_end → agent_end → return
-      └ 否则：有 toolCall 则 executeToolCalls 并追加 toolResults
-      finishTurn → turn_end
-      decision 为 "end" → agent_end → return
-      explicitContinuation = (decision 为 "continue")
-      pendingMessages = 拉 steering
-      若 仍有工具调用 或 pending 非空 → explicitContinuation = false
-  拉 follow-up：非空 → pendingMessages = followUp，continue
-  explicitContinuation 为真 → 置 false，continue
-  break
-emit agent_end
+  while hasMoreToolCalls 或 pending 非空：
+    准备并完成一个 turn
+    assistant 为 error/aborted → 硬退出
+    finishTurn 决定 end → 退出
+    记录 continue 决定，读取 steering
+    若工具结果或 steering 已要求下一轮，消除额外 continue 意图
+  读取 follow-up：非空则设为 pending，回到外层顶部
+  若仍有显式 continue 意图，回到外层顶部
+  否则退出
+发出 agent_end
 ```
 
-**`explicitContinuation` 的兑现方式需要单独说明**：它本身不直接触发请求。内层退出后若两个队列都空，外层 `continue` 回到顶部把 `hasMoreToolCalls` 重置为 `true`，于是内层以"无新消息、纯重发当前上下文"的方式跑一轮——也就是注释里说的 context-only turn。
+内层处理工具结果触发的请求与 steering；它准备停止后，外层检查 follow-up，并在没有自然续跑来源时兑现显式 continue。
 
-**这是原则 1（无状态内核）在内核侧的落地。** `runLoop` 的六个参数里没有任何状态容器：`initialContext` 是调用方传入的副本，`newMessages` 只是往调用方给的数组里追加，运行期的全部变化都收敛在上述五个局部变量中。函数返回后它们随之消失，下一次运行的起点完全由调用方重新决定。
+显式 continue 通过回到外层顶部、重置 hasMoreToolCalls 来促成下一次请求。这种 context-only turn 表示没有队列输入作为继续来源，不保证上下文原样重发：准备回调仍可替换上下文或追加消息。
 
-### 2.3.2 一轮的精确时序
+**二、结束条件优先于队列读取。**
+
+| 条件 | 行为 |
+| --- | --- |
+| assistant 为 error/aborted | 不执行该响应中的工具；调用 finishTurn 但忽略决定，发出结束事件并返回。 |
+| 正常轮次的 finishTurn 返回 end | 在 turn_end 后结束，不再读取队列或调用 prepareNextTurn。 |
+| 工具批次未要求 terminate，或有 steering | 内层继续。 |
+| 内层结束，有 follow-up | 外层把它交给下一轮。 |
+| 没有自然继续来源，finishTurn 要求 continue | 用当前运行状态再准备一次请求。 |
+| 以上均无 | 正常结束。 |
+
+这里描述的是循环的调度动作。宿主回调也可能操作外部队列，不能据此保证整个 run 期间队列从未被消费或修改。
+
+**三、两个队列的区别是投递时机。**
+
+| 项目 | steering | follow-up |
+| --- | --- | --- |
+| 用途 | 当前工作中的插话或引导。 | 等当前自然工作链结束后追加任务。 |
+| 读取点 | runLoop 入口、后续轮次准备后且 pending 为空时、正常 turn_end 后且未被 end 截止时。 | 内层退出后、处理显式 continue 之前。 |
+| 是否抢占当前工具 | 不抢占；已进入的工具批次照常处理，取消另由 signal 控制。 | 不抢占。 |
+
+队列由 Agent 或其他宿主实现，循环只调用取消息函数。
+
+Agent 的默认模式为 one-at-a-time，也支持 all；peek 预览选中消息，drain 消费这些消息。返回类型是 AgentMessage，并不在低层强制改成 user 消息。
+
+### 2.3.5 模型响应与工具结果的数据流
+
+**一、模型请求前还有消息转换与凭据解析。**
+
+[`streamAssistantResponse`](../packages/agent/src/agent-loop.ts:439) 的请求路径是：
 
 ```text
-prepareNextTurn(上一轮的 turn 快照)     ← 位置在下一轮开头，不是上一轮末尾
-  ↓ 可能替换 context / model / reasoning
-steering 补充轮询（仅当此前没取到消息）
-  ↓
-emit turn_start
-  ↓
-注入消息（declareToolChanges 可能顺带插入工具增删的 system message）
-  ↓
-prepareRequest                          ← 每次 provider 请求前，含第一次
-  ↓
-streamAssistantResponse
-  ↓
-工具执行
-  ↓
-finishTurn                              ← 在 turn_end 之前
-  ↓
-emit turn_end
-  ↓
-steering 轮询 → 决定内层是否继续
+currentContext.messages
+  → transformContext（可选）
+  → convertToLlm
+  → normalizeContext
+  → 动态解析 API key
+  → streamFunction(model, context, options)
 ```
 
-三处容易看错的地方：
+transformContext 返回的消息用于这次请求转换，函数本身没有自动将返回数组赋回运行上下文。工具声明通过消息承载，context.tools 留给执行器；provider 负责生成具体线上格式。
 
-1. **`prepareNextTurn` 位于下一轮开头，不在轮末。** 源码注释明确标注这是 v1.5.2 的位置。好处是它拿到"已追加完本轮消息"的定稿快照，且返回值能直接改下一轮的 `context`；代价是 `turn_start` 事件排在它之后——UI 看到 `turn_start` 时，准备阶段（压缩这类长耗时操作）已经结束。
-2. **双轮询规则。** `prepareNextTurn` 可能跑很久，期间用户可能刚插话，所以下一行补拉一次 steering，但**仅当此前 `pendingMessages` 为空**；否则 `one-at-a-time` 模式会在同一轮投递两条。`agent-loop.test.ts:1580` 覆盖了这个场景。
-3. **`prepareRequest` 不轮询队列。** 它的契约只有"替换 context / model / thinkingLevel"，运行中排队的 steering 要等下一次正常轮询点。
+**二、流式 assistant 占用同一个消息位置。**
 
-时序图里"注入消息"这一步由 `declareToolChanges` 完成，它返回的是**待注入消息数组本身**，必要时才在最前面插一条带 `toolsAdded` / `toolsRemoved` 的 system message，`prompts` 原样带回。两个后果：`runAgentLoop` 的 `newMessages` 初值含 prompt，`runAgentLoopContinue` 的初值为空（即 `AgentTurnContext.newMessages` 注释里"prompt runs include the initial prompt messages; continuation runs do not"的由来）；若待注入消息里已有 system message，其工具字段会被视为**意图**，替换成"已提交 transcript 与可执行工具集之间的真实差量"，保证 replay 结果恰好等于 `context.tools`。
+| 流事件 | 运行上下文与 Agent 事件 |
+| --- | --- |
+| start | 追加 partial assistant，发出 message_start。 |
+| text/thinking/toolcall 的更新 | 替换上下文末尾的 partial，发出 message_update。 |
+| done/error | 取得最终结果，替换 partial 或直接追加，发出 message_end。 |
 
-**这是原则 2（transcript 是唯一事实源）在循环侧的落地。** 工具集的变动不是靠某个字段更新，而是追加一条可回放的 system message；循环每次都从 transcript 重放出当前工具集，因此 `pi-ai` 的 `getCurrentTools()` 只需按序扫描消息即可，不需要额外状态。
+没有 start 时会补发 message_start；流自然结束时也会尝试从 result() 取得最终消息。每个文本片段不会作为独立历史消息追加。最终 assistant 返回 runLoop 后，才被加入 newMessages；工具只在完整响应结束后执行，不在 toolcall_end 时立即启动。
 
-### 2.3.3 steering 与 follow-up 双队列
+**三、工具批次分为准备、执行、结果整理。**
 
-|                   | steering                                                   | follow-up          |
-| ----------------- | ---------------------------------------------------------- | ------------------ |
-| 拉取点            | 循环入口、`prepareNextTurn` 之后、每轮 `turn_end` 之后 | 内层循环全部退出后 |
-| 语义              | 在 Agent 工作时插话                                        | 等 Agent 干完再说  |
-| 是否打断当前 turn | 不打断，当前 assistant 消息的工具照常执行                  | 此时已无活可干     |
-| 队列模式          | `one-at-a-time`（默认）/ `all`                         | 同上               |
+```text
+tool_execution_start
+  → 查找工具、prepareArguments、校验参数、beforeToolCall
+  → 执行获准的工具，产生可选的 tool_execution_update
+  → afterToolCall
+  → tool_execution_end
+  → toolResult 的 message_start / message_end
+```
 
-`Agent` 侧对应 `steeringMode` / `followUpMode` 两个 setter。`PendingMessageQueue` 把 `peek()` 与 `drain()` 拆开：`peek` 按模式返回 1 条或全部，`drain` 按同样切片删除，前者支撑 `peekQueuedMessages()` 这类只读预览。
+未知工具、准备失败或被阻止时，可以直接形成错误结果，跳过 execute 和 afterToolCall；执行异常通常也转为错误工具结果。afterToolCall 若替换 content 却未提供 structuredContent，会移除旧 structuredContent，避免两者不一致。
 
-这一节没有对应的设计原则，它是**纯粹的时间点约定**：两个队列都是循环通过 `getSteeringMessages` / `getFollowUpMessages` 主动拉取的，队列本身不存在于循环中，只是被调用方实现（`Agent` 用 `PendingMessageQueue`，其他宿主可换成任何有同样语义的来源）。这一点仍属原则 3（控制反转）。
+全局 toolExecution 为 sequential，或本批任一工具要求 sequential 时，整批串行；否则默认并行。并行模式仍依次准备全部调用，再并发执行获准工具。执行结束事件按各调用完成次序产生，toolResult 消息与 turn_end.toolResults 则按 assistant 原始调用顺序整理。
 
-### 2.3.4 工具执行策略
+这些工具结果的消息事件由批次辅助函数发送，批次返回后 runLoop 再统一追加到 currentContext.messages 和 newMessages。应区分事件发送、Agent 状态追加与运行数组追加的具体位置。
 
-**工具批次**指的是一条 assistant 消息里的全部 `toolCall`。
+**四、截断与 terminate 处理不同问题。**
 
-`runLoop` 用 `message.content.filter(c => c.type === "toolCall")` 取出它们，交给 `executeToolCalls`（[`agent-loop.ts:560`](../packages/agent/src/agent-loop.ts:560)）一次性处理，返回 `{ messages, terminate }`。
+assistant 的 stopReason 为 length 且带工具调用时，runLoop 改走 failToolCallsFromTruncatedMessage，整批生成错误结果而不执行。因为被截断的参数即使可解析，也可能语义残缺，模型需要重新发出完整调用。
 
-不同 assistant 消息属于不同批次，跨轮次不合并。
+terminate 则在已安排调用完成后汇总：非空批次的每个最终结果都为 terminate=true，才取消“因工具结果而默认再请求模型”的行为。它不跳过剩余工具，不直接结束 run；steering、follow-up 或 finishTurn 的 continue 仍可促成下一轮。beforeToolCall 的阻止结果也可以参与这条规则。
 
-**工具执行模式有两种**，由批次内容决定：
+导出的 runToolCall 复用单次工具的准备、校验和前后回调，但不自动发事件或写消息；需要工具内部再调用工具时，可以通过它接入同一套策略。它不是重新启动一轮 Agent 循环。
 
-- **串行**：`config.toolExecution === "sequential"`，或批次中任一工具带 `executionMode: "sequential"`，整批逐个执行。
-- **并行**：其余情况。准备阶段仍然串行（逐个发 `tool_execution_start`、校验参数、跑 `beforeToolCall`），通过的工具再并发 `execute()`。`tool_execution_end` 按完成顺序发出，但 toolResult 消息与 `turn_end.toolResults` 按 assistant 源码顺序排列。
+### 2.3.6 事件如何形成 Agent 状态
 
-**截断拦截发生在批次之前，不在 `executeToolCalls` 里。** 当 `message.stopReason === "length"` 时，`runLoop` 直接改走 `failToolCallsFromTruncatedMessage`，`executeToolCalls` 根本不会被调用，批次里每个工具调用都返回一条错误结果，一个都不执行。原因是流式工具参数靠"尽力而为的 JSON 补全"收尾，被截断的参数可能语法合法但内容残缺，执行它比拒绝更危险。
+使用 Agent 时，底层的 emit 接入 [`processEvents`](../packages/agent/src/agent.ts:616)。该方法先更新实例状态，再按注册顺序 await 订阅者：
 
-**提前结束整批的条件**见 `shouldTerminateToolBatch`：只有每个结果 finalize 后都带 `terminate === true` 才提前收尾，否则继续正常执行。`beforeToolCall` 返回的 block 结果也可以带 `terminate`，参与同一条规则。
+| 事件 | Agent 状态变化 |
+| --- | --- |
+| message_start / message_update | 更新 streamingMessage，供界面或调用方读取当前消息。 |
+| message_end | 清除 streamingMessage，将完成消息追加到 state.messages。 |
+| tool_execution_start / tool_execution_end | 创建新的 pendingToolCalls 集合并添加或移除调用 id。 |
+| turn_end | 若 assistant 带 errorMessage，更新错误状态。 |
+| agent_end | 清除 streamingMessage；此处尚不释放 ActiveRun。 |
 
-**工具内部再调工具复用同一段流程。** 导出的 `runToolCall()`（[`agent-loop.ts:863`](../packages/agent/src/agent-loop.ts:863)）依次执行参数准备、schema 校验、`beforeToolCall`、`execute`、`afterToolCall`，但不发事件、不写消息，所以权限校验不会因为调用层级而漏掉（`coding-agent/src/core/nested-tool-calls.ts` 即此用法）。`finalizeExecutedToolCall` 还有一处处理：`afterToolCall` 若替换了 `content` 却没提供 `structuredContent`，会删掉原来的 `structuredContent`，避免它和新 content 不一致。
+因此模型流期间，currentContext.messages 已经含 partial，而 Agent.state.messages 通常还没有这条 assistant；后者在 message_end 才接收完成消息。工具执行状态与对话历史也分别由不同事件维护。
 
-本节是机制描述，不承载原则。唯一与原则相关的是 `beforeToolCall` / `afterToolCall` 的**位置**：它们在循环内部被调用，而不是由工具自己决定是否执行——这正是原则 3 的表现，策略由调用方通过 config 注入，循环本身不含任何权限判断。
+这解释了为什么 Agent 调用底层后不再根据返回值批量追加消息：历史已经随 message_end 更新，再追加会重复。底层返回值主要供直接使用低层入口的调用方获取本次新增消息。
 
-### 2.3.5 回调Hooks
+订阅者执行时能看到已经更新的 Agent 状态，并接收当前 signal。慢监听器会延迟循环后续步骤；不是无等待的后台通知。订阅的取消函数只解除后续订阅关系，不负责取消正在运行的 Agent。
 
-`AgentOptions` 与 `AgentLoopConfig` 上的可配置项来自三个地方，作用范围各不相同：
+### 2.3.7 正常结束、失败与取消的收尾
 
-| 来源                 | 配置项                                                     | 何时被调用                                        | 能改什么                                                  |
-| -------------------- | ---------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------- |
-| `pi-ai` 的请求选项 | `onPayload` / `onResponse` / `onProviderStreamEvent` | 构造请求时由 `streamAssistantResponse` 原样转交 | 请求体、响应头、原始流事件（只读）                        |
-| Agent 循环自己定义   | `prepareRequest` / `prepareNextTurn` / `finishTurn`  | 请求前 / 轮次间 / `turn_end` 前                 | `context` / `model` / `thinkingLevel`，以及是否继续 |
-| Agent 循环自己定义   | `beforeToolCall` / `afterToolCall`                     | 单次工具执行前后                                  | 单个工具结果，或阻止执行                                  |
-| 依赖注入             | `streamFn`                                               | 每次 provider 请求                                | 整个请求出口，不传时用 `getDefaultStreamFn()` 兜底      |
+**一、正常结束由循环决定，空闲由外层生命周期决定。**
 
-前三个 `on*` 选项 agent-core 既不定义也不调用，只是在 `streamAssistantResponse` 里 `{ ...config }` 一并传给 provider——`AgentLoopConfig extends SimpleStreamOptions` 让它们"顺带"可用，这也是它们出现在 `AgentOptions` 上的原因。
+没有工具结果续跑、队列输入或显式 continue，或者 finishTurn 返回 end 时，循环发出 agent_end。Agent 等待该事件的监听器后，底层调用返回，runWithLifecycle 才进入 finally，调用 finishRun。
 
-后两组是循环自己的回调，区别在于作用范围：轮次回调可以替换整个运行状态（`context` / `model` / `thinkingLevel`）并决定是否继续下一轮；工具回调只能改单次工具结果。`coding-agent` 的用法印证了这个区别——它把 `prepareRequest` 包了一层做虚拟模型重定向（`agent-session.ts:850`），这个动作必须在请求前发生，且与工具无关。
+finishRun 重置 isStreaming、streamingMessage、pendingToolCalls，完成 ActiveRun.promise 并清除 activeRun。waitForIdle 因而等待的是运行收尾，不是单纯等待某个结束事件，也不以业务成功为前提。详细机制见 2.4.5。
 
-**本节是原则 3（控制反转）的集中体现。** 这张表可以反过来读：循环内部没有任何一行代码直接访问会话存储、token 缓存、工具策略或上下文预算，全部经由外部函数注入。原则 4 也在此有一半落地——`emit` 是循环唯一的输出通道，它不返回状态、不写共享对象；另一半（状态如何被 `processEvents` 收敛、`activeRun` 如何加锁）在 `Agent` 侧，不属于本节范围。原则 5 对应表中最后一行的 `streamFn`：不传时 `getDefaultStreamFn()` 抛错，说明它是必需依赖而不是可选增强。
+**二、协议内失败与直接抛错分开处理。**
 
-### 2.3.6 实现边界
+模型通过 error/aborted assistant 表达失败时，循环可正常完成结束事件。若配置回调或监听器直接抛错，低层调用可能 reject；Agent 外层通过 handleRunFailure 尝试合成失败 assistant 并补发消息与结束事件，finally 仍会清理状态。
 
-1. **`prepareNextTurn` 每轮都会被调用**，包括"上轮正常结束、仅因 steering 而继续"的情况；想在这里做压缩的实现需自行判断必要性。
-2. **`turn_start` 在准备之后发出**，长耗时准备期间 UI 收不到"新一轮开始"的信号。
-3. **abort 只在少数检查点判断**（工具执行前、并行批预处理后、工具批结束后）；`streamAssistantResponse` 内部依赖 provider 自行响应 signal。若工具实现不理会 `signal`，abort 无法强制中断。
-4. **`length` 截断导致整批失败**是安全优先的强规则，但批次中"既有完整调用又有截断调用"时偏保守——完整的那一个也被牺牲。
+若失败处理的监听器再次抛错，补发不保证全部完成。直接调用低层入口时，也没有 Agent 这层统一异常收尾，调用方需遵守接口契约并处理拒绝。
+
+**三、取消是协作通知，不是双层循环的统一退出条件。**
+
+Agent.abort 触发 controller，信号向模型、工具与部分回调传递。工具准备和批次调度有局部检查，但 while 条件没有 !signal.aborted；工具取消错误也不会自动等同于 aborted assistant。
+
+因此取消后仍可能经过工具结果、finishTurn、下一次请求准备，直到对应路径结束。执行方若不配合，外层不能强制打断；已经发生的副作用也不会自动回滚。完整传递与检查路径见 2.4.4。
+
+---
+
 
 ## 2.4 实现细节讨论
 
