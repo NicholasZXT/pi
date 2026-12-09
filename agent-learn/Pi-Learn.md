@@ -1882,158 +1882,143 @@ abortController 表达“请停止本次运行”；promise/resolve 表达“本
 
 包名：`@earendil-works/pi-coding-agent`。
 
-> 旧笔记中“模式、执行流程、`createRuntime` 闭包”的骨架仍成立；主要变化是服务清单收缩、`AgentSession` 改为“投影 + 钩子”结构，以及新增 `importFromJsonl()`、诊断对象与工具 `exposure` 模型。
+本章基于当前 v1.5.2 源码，区分会话编排、应用宿主与底层 Agent 执行。3.1 说明职责，3.2 说明入口与模式，3.3 给出全局流程；SDK 使用留待 3.4，具体实现集中在 3.5。与 v0.80.3 的对照暂保留研究主题，不据此断定各机制的引入版本。
 
 ## 3.1 整体设计思路
 
-### 3.1.1 定位：宿主，而不是内核
+### 3.1.1 定位：宿主与会话编排
 
-`pi-coding-agent` 的依赖只有 `pi-agent-core`、`pi-ai`、`pi-tui`、`pi-codemode`、`pi-mcp`，不含 `pi-durable`；`src` 内检索 `AgentHarness` 为零命中。它承接的是 `AgentHarness` 移出后留下的位置：
+`pi-coding-agent` 主要依赖的 Pi 包包括 `pi-agent-core`、`pi-ai`、`pi-tui`、`pi-codemode`、`pi-mcp`，不依赖 `pi-durable`。它直接使用 `Agent`，并提供自己的会话记录、上下文压缩、工具、扩展和应用入口。
 
-- `pi-agent-core` 回答“一轮怎么跑”：循环、双队列、事件、工具执行。
-- `pi-coding-agent` 回答“这一轮该发什么上下文、能用哪些工具、跑在哪个目录、结果怎么落盘、扩展怎么插手”。
+- `pi-agent-core` 负责模型响应、工具执行、双队列和轮次调度。
+- `pi-coding-agent` 决定使用什么上下文与工具、如何解析模型和凭证、如何保存会话，以及怎样与终端或外部程序交互。
 
-因此它不复制 `Agent` 的循环，而是把 `Agent` 当作可装饰的底座：循环里凡“只有宿主才知道”的环节，都通过 `prepareRequest` / `prepareNextTurn` / `finishTurn` / `beforeToolCall` / `afterToolCall` / `transformContext` 注入实现。这一条决定了后面所有分层与命名。
+例如“读取文件并解释”仍由 Agent 执行模型与工具循环；coding-agent 负责提供 read 工具、项目上下文、提示词和历史，并在执行过程中保存结果。它通过 Agent 的回调和事件参与循环，无需维护另一份循环实现。
 
 ### 3.1.2 分层结构
 
-自上而下逐层依赖，每一格是一种职责边界：
+这里的分层表示职责，不是每次请求必经的逐层调用链。创建工厂、依赖集合和持续运行的对象要分别理解：
 
 ```text
-┌────────────────────────────────────────────────────────────────────┐
-│ 进程入口  cli.ts / rpc-entry.ts · setupCli() 设 title、undici、环境│
-├────────────────────────────────────────────────────────────────────┤
-│ main.ts  子命令分流 · 参数解析                                     │
-│ 组装 createRuntime 闭包 · 选择运行模式                             │
-├────────────────────────────────────────────────────────────────────┤
-│ modes/  InteractiveMode(TUI) │ runPrintMode │ runRpcMode           │
-│         只订阅 AgentSessionEvent，核心不认识界面                   │
-├────────────────────────────────────────────────────────────────────┤
-│ AgentSessionRuntime  持有当前 session 与 services                  │
-│ new / resume / fork / import：先 teardown 再 createRuntime 重建    │
-├────────────────────────────────────────────────────────────────────┤
-│ AgentSessionServices  cwd 绑定的基础设施（仅 6 项）                │
-│ cwd · agentDir · modelRuntime · settingsManager · resourceLoader   │
-├────────────────────────────────────────────────────────────────────┤
-│ createAgentSession  sdk.ts  编排器：造 Agent 与 AgentSession       │
-├────────────────────────────────────────────────────────────────────┤
-│ AgentSession  会话语义层（约 4.2k 行）                             │
-│ 投影 · 压缩 · 重试 · 工具装载 · 扩展绑定 · 持久化                  │
-├────────────────────────────────────────────────────────────────────┤
-│ Agent  pi-agent-core  循环 · 双队列 · 事件 · 工具执行              │
-├────────────────────────────────────────────────────────────────────┤
-│ pi-ai  Message · Model · streamSimple                              │
-└────────────────────────────────────────────────────────────────────┘
+CLI / RPC 进程入口                         SDK 调用方
+  → main.ts                                → src/index.ts 的公开 API
+      → 确定会话、cwd、设置和模式              → createAgentSession(options)
+      → createAgentSessionRuntime(factory)             │
+          → factory：创建 services、解析选项           │
+          → createAgentSessionFromServices()           │
+              → createAgentSession() ←─────────────────┘
+                  → 创建 Agent + AgentSession
+
+CLI 模式宿主 ──持有──→ AgentSessionRuntime
+                       ├─ 当前 AgentSession ──编排──→ Agent ──请求──→ pi-ai
+                       ├─ 当前 AgentSessionServices
+                       └─ 创建工厂，供会话替换时复用
+
+SDK 调用方也可直接持有 AgentSession，不经过 main.ts 或模式宿主。
 ```
 
 三个关键事实：
 
-1. **`AgentSessionServices` 只是基础设施。** [`agent-session-services.ts:73`](../packages/coding-agent/src/core/agent-session-services.ts:73) 的内容为 `cwd / agentDir / modelRuntime / settingsManager / resourceLoader / diagnostics`。凭证在 `ModelRuntime` 内部（`RuntimeCredentials`），`ModelRegistry` 由 `AgentSession` 在 [`_buildRuntime()`](../packages/coding-agent/src/core/agent-session.ts:3761) 里现场创建，`ExtensionRunner` 完全归 `AgentSession` 所有。旧笔记把这三者列进 services 已不成立。
-2. **服务与会话分两步创建。** [`createAgentSessionServices()`](../packages/coding-agent/src/core/agent-session-services.ts:135) 先按目标 cwd 建服务，[`createAgentSessionFromServices()`](../packages/coding-agent/src/core/agent-session-services.ts:214) 再用服务解析模型、思考等级、工具后调用 [`createAgentSession()`](../packages/coding-agent/src/core/sdk.ts:191)。原因写在接口注释里：投影、模型与工具选项必须针对**目标** cwd 解析，而不是启动时的 cwd。
-3. **`AgentSessionRuntime` 是唯一会被替换的对象。** [`AgentSessionRuntime`](../packages/coding-agent/src/core/agent-session-runtime.ts:74) 持有当前 `AgentSession` 与 `AgentSessionServices`，并将创建它的工厂一起存下，`switchSession()` / `newSession()` / `fork()` / `importFromJsonl()` 都走同一条路径：先 `emitBeforeX` 求可否取消，再 `teardownCurrent()`（abort → `session_shutdown` → `dispose`），再 `createRuntime()`，最后 `rebindSession()` 让宿主重新订阅。宿主侧必须实现 `setRebindSession()`，否则替换后订阅会挂在旧会话上。
+1. **Services 是依赖集合。** [`AgentSessionServices`](../packages/coding-agent/src/core/agent-session-services.ts) 包含 `cwd / agentDir / modelRuntime / settingsManager / resourceLoader / diagnostics`。凭证由 ModelRuntime 管理；AgentSession 的 `_buildRuntime()` 创建 ExtensionRunner，并为其提供 ModelRegistry 视图。Services 本身不执行 Agent。
+2. **创建服务与创建会话可以分开。** CLI 先按目标 cwd 调用 `createAgentSessionServices()`，在 `main.ts` 中解析模型范围和 CLI 会话选项，再经 `createAgentSessionFromServices()` 转交 SDK 工厂。`createAgentSession()` 继续处理默认值、恢复已有会话并组装对象。直接使用 SDK 时，也可让工厂创建未显式传入的依赖。
+3. **Runtime 稳定，当前会话与服务被替换。** [`AgentSessionRuntime`](../packages/coding-agent/src/core/agent-session-runtime.ts) 保存工厂；new、resume、fork、import 等操作经过各自的校验与可取消事件，再结束旧会话，创建新会话与服务，通过 `apply()` 更新持有内容。依赖旧 Session 的宿主订阅和 UI 需要通过 `setRebindSession()` 重新绑定。不是替换 Runtime 对象本身。
 
 ### 3.1.3 设计原则
 
-**1. 会话是唯一事实源，`agent.state.messages` 只是投影。**
+**1. 会话记录是上下文重建的权威来源，执行状态由 Agent 维护。**
 
-`SessionManager` 拥有 entry 树（JSONL + `parentId`），[`buildSessionProjection()`](../packages/coding-agent/src/core/session-manager.ts:544) 把“当前叶路径 + 最新压缩 + context edit”算成模型上下文。`AgentSession` 在每次请求前用投影覆盖 `Agent` 的依据：
+[`SessionManager`](../packages/coding-agent/src/core/session-manager.ts) 保存带 `parentId` 的 entry 树，可使用 JSONL 持久化，也可仅保存在内存。`buildSessionProjection()` 将当前分支、压缩记录和 context edit 转换为请求上下文；这里的“投影”就是从会话记录计算出的消息视图。
 
-- [`_installAgentRequestProjection()`](../packages/coding-agent/src/core/agent-session.ts:848) 在 `prepareRequest` 里把 `context.messages` 换成当前投影，`tools` 保留可执行实现。
-- [`_refreshFinalizedContext()`](../packages/coding-agent/src/core/agent-session.ts:999) 在投影变化后写回 `agent.state.messages`，供 UI 与工具读取。
+AgentSession 在请求前采用该投影，并在需要时刷新 `agent.state.messages`。但 Agent 仍拥有当前模型、工具实现、执行中消息、队列和取消状态，不能把整个 `agent.state` 都当成会话树的被动副本。直接赋值 `agent.state.messages` 也不会改写 SessionManager 中的历史。
 
-由此派生三个日常现象：`systemPrompt` 是 getter，从 [`buildSystemPromptSections()`](../packages/coding-agent/src/core/system-prompt.ts:128) 现算；工具集变更写成带 `toolsAdded` / `toolsRemoved` 的 system message，恢复会话时 [`_restoreToolsFromTranscript()`](../packages/coding-agent/src/core/agent-session.ts:1900) 重放得到当前装载；外部无法靠赋值 `agent.state.messages` 改写持久化历史（SDK 文档明确写了这一点）。
+提示词与工具声明的变化可以作为 system 消息保留并重放；`session.systemPrompt` 则根据当前提示词选项构建，可能包含尚未发送的变化，不能简单理解成读取历史中的首条 system 消息。
 
-**2. 装饰 `Agent`，不 fork 它。**
+**2. 通过回调与事件扩展 Agent 的行为。**
 
-`AgentSession` 构造函数里连装六个装置，全部包装 `pi-agent-core` 已有的可替换属性：
+AgentSession 在构造时安装工具前后处理、请求投影、轮间刷新和轮次边界等回调，并订阅 Agent 事件。例如工具结果交给扩展处理、下轮请求前压缩上下文，都在既有循环的接入点完成。具体六组接入见 3.6 的“AgentSession 的回调接入与请求投影”；底层循环本身见第二章。
 
-| 装置                                     | 位置                                                                                | 作用                                                                   |
-| ---------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `_installAgentToolHooks`               | [`agent-session.ts:713`](../packages/coding-agent/src/core/agent-session.ts:713)   | `tool_call` / `tool_result` 交给扩展；顺带归一化工具结果中的图片   |
-| `_installAgentRequestProjection`       | [`agent-session.ts:848`](../packages/coding-agent/src/core/agent-session.ts:848)   | 请求上下文取自投影；虚拟模型路由；阈值自动压缩                         |
-| `_installAgentNextTurnRefresh`         | [`agent-session.ts:959`](../packages/coding-agent/src/core/agent-session.ts:959)   | 轮间压缩、重算系统提示与工具装载                                       |
-| `_installAgentBoundaryHooks`           | [`agent-session.ts:947`](../packages/coding-agent/src/core/agent-session.ts:947)   | `turn_end` 边界事件，扩展可决定继续                                  |
-| `_installHiddenDeclarationsProjection` | [`agent-session.ts:1857`](../packages/coding-agent/src/core/agent-session.ts:1857) | 按 `prepareLoadout` 的隐藏集合过滤工具声明                           |
-| `_installAgentForcedPromptProjection`  | [`agent-session.ts:1877`](../packages/coding-agent/src/core/agent-session.ts:1877) | `before_agent_start` 的强制 prompt 只投影到请求头，不写入 transcript |
+**3. 与 cwd 相关的服务按目标会话重新创建。**
 
-代价是控制流分散：一次请求的“消息从哪来、模型换成谁、是否先压缩”要在三个函数里拼出来。收益是核心保持供应商无关，宿主不必维护循环副本。
+例如恢复另一个项目的会话时，设置、AGENTS.md 和项目扩展应按目标 cwd 解析。CLI 在会话选择后建立服务；替换会话时复用工厂重新创建 Session 与 Services，Runtime 继续存在。CLI 资源路径在进入工厂前解析为绝对路径，避免切换 cwd 后改变含义。
 
-**3. cwd 绑定服务，靠工厂闭包重建。**
+**4. 项目信任决定项目设置与资源如何参与加载。**
 
-凡是与目录相关的东西（`.pi/settings.json`、`AGENTS.md`、项目扩展、会话目录）都封在 services 里。切换 cwd 不迁移状态，而是丢弃旧 runtime 后用同一个 factory 重建。工厂来自 [`main()`](../packages/coding-agent/src/main.ts:611) 内的闭包（[`main.ts:793`](../packages/coding-agent/src/main.ts:793)），捕获解析后的 CLI 参数、trust store 与诊断收集器。CLI 给出的资源路径在进入闭包前即 `resolveCliPaths()` 成绝对路径，避免换 cwd 后被重新解释。
+CLI 需要解析信任时，向 [`DefaultResourceLoader.reload()`](../packages/coding-agent/src/core/resource-loader.ts:541) 传入解析回调。预加载阶段先将项目设置视为不受信任，加载允许的用户/全局、临时 CLI 扩展和内联工厂，内置扩展留到正式阶段；随后进行信任决策、更新设置，再加载最终资源集合。预加载不是按“是否声明 project_trust 处理器”筛选扩展。
 
-**4. 信任边界在资源加载之前。**
+这套询问流程由 CLI 宿主接入，不应假设直接调用 SDK 会自动采用相同的交互式信任流程。
 
-[`DefaultResourceLoader.reload()`](../packages/coding-agent/src/core/resource-loader.ts:541) 先只加载“声明了 `project_trust` 处理器”的扩展，调用 [`resolveProjectTrusted()`](../packages/coding-agent/src/core/project-trust.ts:47) 拿到决定后执行 `settingsManager.setProjectTrusted()`，再完整加载项目设置与资源。顺序是硬约束：项目扩展是以进程权限执行的代码，不是数据。
+**5. 工具定义、模型声明和工具间调用分别管理。**
 
-**5. 工具是“定义优先”的。**
+[`ToolDefinition`](../packages/coding-agent/src/core/extensions/types.ts:600) 包含参数、执行函数、提示词贡献、`exposure`、`defaultActive` 和 `prepareLoadout` 等信息，再适配为 AgentTool。
 
-注册单位是 [`ToolDefinition`](../packages/coding-agent/src/core/extensions/types.ts:600)，带 `exposure`（[`types.ts:537`](../packages/coding-agent/src/core/extensions/types.ts:537)）、`defaultActive`、`promptSnippet`、`promptGuidelines`、`namespace`、`prepareLoadout`，再经 [`wrapToolDefinition()`](../packages/coding-agent/src/core/tools/tool-definition-wrapper.ts:27) 适配成 `AgentTool`。两个后果值得记住：
+`exposure` 区分 direct、model-only、codemode、deferred、hidden：例如 model-only 不允许其他工具调用，codemode/deferred 注册后可供工具间调用而不必先向模型声明。活动集合通常对应声明给模型的工具，但 `prepareLoadout.hiddenDeclarations` 还可只在请求中隐藏声明，保留活动状态与历史声明。因此“已注册”“活动”“本次请求可见”“可被其他工具调用”不能混为一谈。
 
-- “能否被模型调用”与“能否被其他工具调用”是两件事。`getActiveToolNames()` 给前者，`_getCallableTools()` 给后者；`codemode` / `deferred` 工具不声明也能被调。
-- 系统提示里的工具清单是从定义派生的，所以 `prepareLoadout` 改描述或隐藏声明时，prompt 的 tools 段与 rules 段会一起变。
+**6. 模式适配交互与协议，会话层承担执行语义。**
 
-**6. 模式只做 I/O，核心不认识界面。**
-
-[`resolveAppMode()`](../packages/coding-agent/src/main.ts:115) 把所有入口压成 `interactive | print | json | rpc`，三种非交互实现都只订阅 `AgentSessionEvent` 往外写。两个不显眼但关键的机制：
-
-- [`takeOverStdout()`](../packages/coding-agent/src/core/output-guard.ts:45) 把 `process.stdout.write` 改道到 stderr，保证 JSON / RPC 的 stdout 不被第三方日志污染；`writeRawStdout()` 串行化写入并处理背压。
-- 扩展有独立的 `ExtensionMode`（`tui | rpc | json | print`），UI 能力按模式降级，所以同一个扩展在各种模式下都能加载，只是可用的界面手段不同。
+模式层负责输入、输出、扩展 UI、会话操作绑定和退出协调，不实现底层模型与工具循环。核心通过 ExtensionUIContext 等接口使用宿主能力，不依赖某个具体 TUI 组件。SDK 调用方也可以提供自己的事件处理和界面。
 
 ### 3.1.4 模块清单
 
-| 目录 / 文件                                                                                      | 职责                                                                                                                                                              | 规模（行）                        |
-| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| [`main.ts`](../packages/coding-agent/src/main.ts)                                               | 子命令分流、参数解析、组装 `createRuntime` 闭包、选择模式                                                                                                       | 963                               |
-| [`cli/`](../packages/coding-agent/src/cli)                                                      | 参数解析、登录/登出、文件参数、启动 UI、会话选择                                                                                                                  | —                                |
-| [`modes/interactive/`](../packages/coding-agent/src/modes/interactive)                          | TUI 模式：`pi-tui` 组件、主题、选择器、树视图                                                                                                                   | 其中 `interactive-mode.ts` 6669 |
-| [`modes/print-mode.ts`](../packages/coding-agent/src/modes/print-mode.ts)                       | 单次执行，文本或 JSONL 事件流                                                                                                                                     | 165                               |
-| [`modes/rpc/`](../packages/coding-agent/src/modes/rpc)                                          | stdin/stdout JSON 协议，含 `RpcClient`                                                                                                                          | —                                |
-| [`core/agent-session-runtime.ts`](../packages/coding-agent/src/core/agent-session-runtime.ts)   | 会话替换（new / resume / fork / import）与服务重建                                                                                                                | 419                               |
-| [`core/agent-session-services.ts`](../packages/coding-agent/src/core/agent-session-services.ts) | cwd 绑定服务工厂                                                                                                                                                  | 220                               |
-| [`core/sdk.ts`](../packages/coding-agent/src/core/sdk.ts)                                       | 编排：模型解析、工具选择、`Agent` 与 `AgentSession` 创建                                                                                                      | 446                               |
-| [`core/agent-session.ts`](../packages/coding-agent/src/core/agent-session.ts)                   | 会话语义：投影、压缩、重试、工具装载、扩展绑定、Bash                                                                                                              | 4162                              |
-| [`core/session-manager.ts`](../packages/coding-agent/src/core/session-manager.ts)               | entry 树、JSONL 持久化、投影与压缩裁剪                                                                                                                            | 1837                              |
-| [`core/extensions/`](../packages/coding-agent/src/core/extensions)                              | 扩展契约（`types.ts` 2069 行）、加载器、`ExtensionRunner`                                                                                                     | —                                |
-| [`core/tools/`](../packages/coding-agent/src/core/tools)                                        | 内置工具定义与渲染器                                                                                                                                              | —                                |
-| [`core/resource-loader.ts`](../packages/coding-agent/src/core/resource-loader.ts)               | 扩展、技能、模板、主题、上下文文件的发现与装载                                                                                                                    | 1191                              |
-| [`core/settings-manager.ts`](../packages/coding-agent/src/core/settings-manager.ts)             | 全局 + 项目设置合并、信任状态                                                                                                                                     | 1248                              |
-| [`core/model-runtime.ts`](../packages/coding-agent/src/core/model-runtime.ts)                   | 模型目录、凭证、provider 注册、虚拟模型路由                                                                                                                       | 1008                              |
-| [`core/system-prompt.ts`](../packages/coding-agent/src/core/system-prompt.ts)                   | 结构化 system prompt 的分段构建与差量                                                                                                                             | 210                               |
-| [`core/messages.ts`](../packages/coding-agent/src/core/messages.ts)                             | `bashExecution` / `custom` / 摘要等自定义消息与 [`convertToLlm()`](../packages/coding-agent/src/core/messages.ts:148)                                        | 179                               |
-| [`extensions/`](../packages/coding-agent/src/extensions)                                        | 内置扩展：`llama.cpp`、`codemode`、`tool-search`、`mcp`（后三者 `replaceable`，见 [`index.ts:7`](../packages/coding-agent/src/extensions/index.ts:7)） | —                                |
-
-`src` 合计约 71k 行，分布很不均匀：TUI 与会话语义占大部分，SDK 编排与运行时只有数百行。这本身说明设计取舍——复杂度压在“会话如何组织上下文”和“界面如何呈现”，而不是“如何拼装对象”。
+| 目录 / 文件 | 职责 |
+| --- | --- |
+| [`src/index.ts`](../packages/coding-agent/src/index.ts) | 包的公开 API，导出 SDK、会话类型、工具、模式与扩展接口。 |
+| [`cli.ts`](../packages/coding-agent/src/cli.ts)、[`rpc-entry.ts`](../packages/coding-agent/src/rpc-entry.ts) | 进程设置与 main 调用。 |
+| [`main.ts`](../packages/coding-agent/src/main.ts)、[`cli/`](../packages/coding-agent/src/cli) | 子命令、参数、会话选择、服务组装和模式分发。 |
+| [`modes/`](../packages/coding-agent/src/modes) | Interactive、Print/JSON、RPC 及 RpcClient。 |
+| [`agent-session-runtime.ts`](../packages/coding-agent/src/core/agent-session-runtime.ts) | 持有当前会话和服务，协调替换、重绑与退出。 |
+| [`agent-session-services.ts`](../packages/coding-agent/src/core/agent-session-services.ts) | 创建 cwd 绑定的依赖集合，并转交会话创建选项。 |
+| [`sdk.ts`](../packages/coding-agent/src/core/sdk.ts) | 默认值与会话恢复、模型和工具选择、Agent 与 AgentSession 的组装。 |
+| [`agent-session.ts`](../packages/coding-agent/src/core/agent-session.ts) | 输入、上下文投影、压缩、重试、工具装载、扩展与事件编排。 |
+| [`session-manager.ts`](../packages/coding-agent/src/core/session-manager.ts) | entry 树、JSONL、分支、上下文编辑与投影。 |
+| [`core/extensions/`](../packages/coding-agent/src/core/extensions)、[`extensions/`](../packages/coding-agent/src/extensions) | 扩展契约与运行器；CLI 提供的内置扩展。 |
+| [`core/tools/`](../packages/coding-agent/src/core/tools) | 内置工具定义、执行与渲染器。 |
+| [`resource-loader.ts`](../packages/coding-agent/src/core/resource-loader.ts)、[`settings-manager.ts`](../packages/coding-agent/src/core/settings-manager.ts) | 资源发现与加载、设置合并及信任状态。 |
+| [`model-runtime.ts`](../packages/coding-agent/src/core/model-runtime.ts) | 模型目录、凭证、provider 注册和虚拟模型路由。 |
+| [`system-prompt.ts`](../packages/coding-agent/src/core/system-prompt.ts)、[`messages.ts`](../packages/coding-agent/src/core/messages.ts) | 提示词分段与差量、自定义消息到模型消息的转换。 |
+| [`core/compaction/`](../packages/coding-agent/src/core/compaction) | 上下文用量估计、摘要、压缩与分支摘要。 |
 
 ### 3.1.5 与旧版结论的对照
 
-| 旧笔记结论                                                      | 1.5.2 状态                                                                                   |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| 多种运行模式，模式无关的核心 `AgentSession`                   | 成立。补充 `importFromJsonl()` 与扩展侧 `ExtensionMode`                                  |
-| `AgentSessionServices` 是 cwd 绑定服务层                      | 成立，但**服务清单要改**：无 `AuthStorage` / `ModelRegistry` / `ExtensionRunner` |
-| `createRuntime` 工厂闭包                                      | 成立。需补诊断对象、`setRebindSession()`、trust 解析时机                                   |
-| 不使用 `AgentHarness`，自建会话 / 压缩 / 消息 / 扩展 / 提示词 | 成立。更准确的表述是：自建在**投影与钩子**上，不另写循环                               |
-| 工具工厂 `createXxxTool(cwd, options)`                        | 成立，但一等公民是 `ToolDefinition`，工厂只是内置定义的构造方式                            |
-| 会话 JSONL + `parentId` 树                                    | 成立。需强调 `SessionManager` 是上下文权威，`agent.state.messages` 是镜像                |
-| 扩展可注册工具、命令、快捷键、UI                                | 成立。补充 `exposure` 模型、`prepareLoadout`、`replaceable` 内置扩展                   |
+以下按旧笔记的研究主题归纳当前实现，不判断具体机制在哪个版本引入。
 
-旧笔记没有、新增值得关注的部分：会话投影作为唯一事实源、六个装饰装置、工具 `exposure` 五态、内置扩展的可替换机制、stdout 接管与背压、把诊断作为返回值而非直接打印。
+| 旧笔记主题 | 当前源码应如何理解 |
+| --- | --- |
+| 模式无关的 AgentSession | 保留；模式负责交互与协议适配，会话负责执行编排。 |
+| cwd 绑定服务层 | Services 包含六项；ModelRegistry 和 ExtensionRunner 不在该集合中。 |
+| createRuntime 工厂 | 创建并替换 Session 与 Services；Runtime 本身保持稳定。 |
+| 自建会话、压缩、扩展 | 直接使用 Agent，通过回调和事件实现，不依赖 AgentHarness 或 pi-durable。 |
+| 工具工厂与扩展工具 | 结合 ToolDefinition、exposure、活动集合和请求声明理解。 |
+| JSONL 与 parentId 树 | 区分会话记录、请求投影与 Agent 执行状态。 |
 
 ## 3.2 执行模式
 
-### 3.2.1 执行模式一览
+### 3.2.1 执行入口与模式选择
 
-对外只有三个独立实现，但用户可感知的入口有四个（JSON 与文本同属 `runPrintMode()`）：
+进程入口和 SDK API 入口是两条路径：
+
+| 入口 | 调用关系 | 职责 |
+| --- | --- | --- |
+| [`cli.ts`](../packages/coding-agent/src/cli.ts) | `setupCli()` → `main(argv)` | 设置进程标题、环境标记、warning 和 HTTP dispatcher，再启动 CLI。 |
+| [`rpc-entry.ts`](../packages/coding-agent/src/rpc-entry.ts) | 独立进程设置 → `main(["--mode", "rpc", ...argv])` | 使用 RPC 进程标题并指定默认模式；不调用 setupCli()。 |
+| [`src/index.ts`](../packages/coding-agent/src/index.ts) | 导出 `createAgentSession` 等 API | 由调用方创建、驱动和释放会话，可绕过 CLI/TUI。 |
+
+SDK 是程序化接入方式，不是 `resolveAppMode()` 的另一个模式。
+
+默认 SDK 工厂仍可能加载设置和项目资源；CLI 内置扩展由 main() 提供，SDK 若需要应自行配置。使用步骤留待 3.4。
+
+CLI 模式有三个独立实现、四种运行期取值（JSON 与文本同属 `runPrintMode()`）：
 
 | 模式         | 入口文件                                                                                                           | CLI 触发方式                       | 生命周期       | 说明                                      |
 | ------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------- | -------------- | ----------------------------------------- |
 | Interactive  | [`modes/interactive/interactive-mode.ts`](../packages/coding-agent/src/modes/interactive/interactive-mode.ts:469) | 默认（stdin 与 stdout 都是 TTY）   | 持续运行       | 完整 TUI：滚动区 + 输入坞，扩展可插入组件 |
-| Print (text) | [`modes/print-mode.ts`](../packages/coding-agent/src/modes/print-mode.ts:33)                                      | `pi -p "…"`、流重定向、管道输入 | 单次执行后退出 | 只输出末条 assistant 文本                 |
-| Print (json) | 同上                                                                                                               | `pi --mode json "…"`            | 单次执行后退出 | 输出 JSONL 事件流                         |
+| Print (text) | [`modes/print-mode.ts`](../packages/coding-agent/src/modes/print-mode.ts:33)                                      | `pi -p "…"`、流重定向、管道输入 | 给定消息序列执行后退出 | 只输出末条 assistant 文本                 |
+| Print (JSON) | 同上                                                                                                               | `pi --mode json "…"`            | 给定消息序列执行后退出 | 输出 JSONL 事件流                         |
 | RPC          | [`modes/rpc/rpc-mode.ts`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts:54)                                  | `pi --mode rpc`                  | 长期驻留       | stdin/stdout JSONL 双向协议               |
 | RPC Client   | [`modes/rpc/rpc-client.ts`](../packages/coding-agent/src/modes/rpc/rpc-client.ts:56)                              | SDK 编程调用                       | 随宿主进程     | 不是模式，是 spawn 子进程的便利封装       |
 
-判定集中在 [`resolveAppMode()`](../packages/coding-agent/src/main.ts:115)。CLI 层有两个容易混淆的类型：参数里的 [`Mode`](../packages/coding-agent/src/cli/args.ts:11) 是 `"text" | "json" | "rpc"`（输出接口），运行期的 [`AppMode`](../packages/coding-agent/src/core/project-trust.ts:13) 是 `"interactive" | "print" | "json" | "rpc"`（实际跑法），前者推后者：
+判定集中在 [`resolveAppMode()`](../packages/coding-agent/src/main.ts:115)。
+
+CLI 层有两个容易混淆的类型：参数里的 [`Mode`](../packages/coding-agent/src/cli/args.ts:11) 是 `"text" | "json" | "rpc"`（输出接口），运行期的 [`AppMode`](../packages/coding-agent/src/core/project-trust.ts:13) 是 `"interactive" | "print" | "json" | "rpc"`（实际跑法），前者推后者：
 
 ```text
 --mode rpc            → rpc
@@ -2044,40 +2029,40 @@ abortController 表达“请停止本次运行”；promise/resolve 表达“本
 
 三个易错点：
 
-1. **`--mode text` 不强制单次执行。** 它只是文本输出偏好；stdin 与 stdout 都是终端时仍进 `interactive`。真正强制一次性的是 `--print` 或流重定向（`docs/cli.md` 亦如此说明）。
-2. **管道输入会降级模式。** [`main.ts:958`](../packages/coding-agent/src/main.ts:958) 读到 stdin 内容后，若当前是 `interactive` 则改为 `print`，所以 `cat x | pi` 不开 TUI。
+1. **`--mode text` 不强制单次执行。** 它只是文本输出偏好；stdin 与 stdout 都是终端时仍进 `interactive`。真正选择执行后退出模式的是 `--print` 或流重定向（`docs/cli.md` 亦如此说明）。
+2. **管道通常在初始判定时就选择 print。** `cat x | pi` 的 stdin 不是 TTY，resolveAppMode() 已返回 print。随后还有内容检查作为补充路径：[`main.ts:958`](../packages/coding-agent/src/main.ts:958) 读到 stdin 内容后，若当前是 `interactive` 则改为 `print`。
 3. **`json` 与 `print` 共用实现。** 二者都调 [`runPrintMode()`](../packages/coding-agent/src/modes/print-mode.ts:33)，差别只是 [`toPrintOutputMode()`](../packages/coding-agent/src/main.ts:128) 给的 `"json" | "text"`；分发点在 [`main.ts:1010`](../packages/coding-agent/src/main.ts:1010) 起。
 
-### 3.2.2 三种模式对比
+### 3.2.2 模式一览与共同职责
 
 | 维度              | Interactive                                        | Print / JSON                                                             | RPC                                                                      |
 | ----------------- | -------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
 | 核心类            | `InteractiveMode`                                | [`runPrintMode()`](../packages/coding-agent/src/modes/print-mode.ts:33) | [`runRpcMode()`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts:54) |
 | I/O               | `pi-tui` 渲染终端                                | stdout 文本；JSONL 事件流                                                | stdin/stdout 双向 JSONL                                                  |
-| 生命周期          | 持续，等待输入                                     | 单次后退出                                                               | 长期驻留，`Promise<never>` 挂住进程                                    |
+| 生命周期          | 持续，等待输入                                     | 给定消息序列后退出                                                               | 长期驻留，`Promise<never>` 挂住进程                                    |
 | 输出内容          | 组件树                                             | 末条 assistant 文本 / 全部事件                                           | 响应 + 事件 + 扩展 UI 请求                                               |
 | 扩展 UI           | 完整 TUI 上下文                                    | 无（落到 `noOpUIContext`）                                             | 代理到客户端，`ctx.hasUI` 为真                                         |
 | `ExtensionMode` | `"tui"`                                          | `"print"` / `"json"`                                                 | `"rpc"`                                                                |
 | 命令上下文动作    | 全套                                               | 全套，但多数 UI 方法无效                                                 | 全套                                                                     |
 | 会话替换          | 支持 `/new`、`/resume`、`/fork`、`/import` | 支持                                                                     | 支持（对应 RPC 命令）                                                    |
 
-三种模式都接收同一个 `AgentSessionRuntime`，因此**共同契约只有四条**：
+三种模式都接收 `AgentSessionRuntime`，主要接入点如下；stdout 接管由 main() 提前完成，不是模式函数自动执行的初始化：
 
 | 契约                         | 交互模式                         | Print / JSON                                     | RPC                              |
 | ---------------------------- | -------------------------------- | ------------------------------------------------ | -------------------------------- |
 | `setRebindSession()`       | 重绑订阅并重画                   | 重绑订阅                                         | 重绑订阅与 UI 上下文             |
 | `session.bindExtensions()` | `mode: "tui"` + 完整 UI 上下文 | `mode` 为 `print` / `json`，不传 UI 上下文 | `mode: "rpc"` + 代理 UI 上下文 |
-| 订阅 `AgentSessionEvent`   | 转成 TUI 组件                    | 转成 JSONL 或末条文本                            | 转成 JSONL                       |
+| 会话事件与结果输出   | 订阅事件，更新 TUI 组件                    | JSON 订阅事件；text 完成后读取末条消息                            | 订阅并转成 JSONL                       |
 | stdout 处置                  | 直接使用                         | `takeOverStdout()`                             | `takeOverStdout()`             |
 
 两点值得单独说明：
 
-- **扩展绑定是可选加固，不是必需初始化。** [`AgentSession`](../packages/coding-agent/src/core/agent-session.ts:494) 的默认状态是 `_extensionMode = "print"` 且 `uiContext` 为 [`noOpUIContext`](../packages/coding-agent/src/core/extensions/runner.ts:331)。某个模式忘了绑定不会崩，只是扩展拿不到 UI、`ctx.hasUI` 为假。同一个扩展能在四种模式下加载，靠的就是 `ctx.mode` 与 `ctx.hasUI` 这两条判断，模式差异被收敛到扩展里，而不是让扩展去探测终端。
-- **stdout 接管保护协议流。** [`takeOverStdout()`](../packages/coding-agent/src/core/output-guard.ts:45) 把 `process.stdout.write` 改道到 stderr，协议输出改走 `writeRawStdout()`——单队列串行写入，遇 `ENOBUFS` / `EAGAIN` 退避重试；上层可用 `waitForRawStdoutBackpressure()` 反压。触发条件是“非交互且不是纯元数据命令”（[`main.ts:703`](../packages/coding-agent/src/main.ts:703)），这样 `--help`、`--list-models` 仍能正常打印。
+- **扩展绑定包含生命周期启动。** 默认 print 模式和 noOpUIContext 允许基本会话在无 UI 绑定时工作，但 [`bindExtensions()`](../packages/coding-agent/src/core/agent-session.ts:3413) 还会绑定命令动作、发送 session_start、报告未处理的 MCP 配置并触发 resources_discover。省略绑定不只是少了 UI，不能将其视为完整扩展启动的等价路径。
+- **stdout 接管保护协议流。** [`takeOverStdout()`](../packages/coding-agent/src/core/output-guard.ts:45) 把 `process.stdout.write` 改道到 stderr，协议输出改走 `writeRawStdout()`——单队列串行写入，遇 `ENOBUFS` / `EAGAIN` 退避重试；上层可用 `waitForRawStdoutBackpressure()` 反压。触发条件是“非交互且不是纯元数据命令”（[`main.ts:703`](../packages/coding-agent/src/main.ts:703)），纯元数据形式的 `--help`、`--list-models` 保持正常 stdout；显式携带 --print 或 --mode 时不属于这个例外。直接以 SDK 调用模式函数时，也不能假设已接管 stdout。
 
-### 3.2.3 InteractiveMode 骨架
+### 3.2.3 InteractiveMode
 
-`interactive-mode.ts` 有 6669 行，但骨架只有四件事。
+本节按渲染、布局、事件和输入四部分理解交互宿主。
 
 **1. 两个渲染器，一棵组件树。**
 
@@ -2105,7 +2090,7 @@ abortController 表达“请停止本次运行”；promise/resolve 表达“本
 
 **3. 事件到组件是显式映射，没有通用抽象。**
 
-`handleEvent()` 的 `switch` 逐类处理：`message_update` 增量刷新流式组件，并就地创建 `ToolExecutionComponent`；`message_end` 定稿或标记错误；`tool_execution_end` 收尾；`compaction_end` 换成摘要组件。新增事件类型必须显式加分支，这是刻意的——每类事件的呈现差异太大，抽象反而更绕。
+`handleEvent()` 的 `switch` 逐类处理：`message_update` 增量刷新流式组件，并就地创建 `ToolExecutionComponent`；`message_end` 定稿或标记错误；`tool_execution_end` 收尾；`compaction_end` 换成摘要组件。需要界面反馈的事件由对应分支处理；并不是每种会话事件都必须新增一个组件分支。
 
 **4. 输入循环是“拉取 + 回调”双通道。**
 
@@ -2120,18 +2105,20 @@ while (true) {
 
 ### 3.2.4 Print 与 JSON
 
-[`runPrintMode()`](../packages/coding-agent/src/modes/print-mode.ts:33) 只有 165 行。
+[`runPrintMode()`](../packages/coding-agent/src/modes/print-mode.ts:33) 顺序处理初始消息与后续 messages，再释放 runtime；一次启动不等于只能执行一个 prompt。
 
 ```text
-bindExtensions(mode) → 订阅事件
-  ├─ json：写 session header 一行，然后每个事件写一行
-  └─ text：跑完所有 prompt 后取末条 assistant 消息写正文
+json：先写 session header 一行
+  → bindExtensions(mode) → 订阅事件
+  → 顺序执行初始消息与后续 messages
+      ├─ json：执行期间每个事件写一行
+      └─ text：全部完成后取末条 assistant 消息写正文
 finally: runtimeHost.dispose()
 ```
 
 三个细节：
 
-- **JSON 事件经过裁剪。** [`toJsonEvent()`](../packages/coding-agent/src/modes/json-event.ts) 剥掉 `message_update` 里的 `partial` 快照，只留增量、usage 与工具调用 id/名称。整条消息在 `message_start` 与 `message_end` 各给一次，中间不重复传输。
+- **JSON 事件经过裁剪。** [`toJsonEvent()`](../packages/coding-agent/src/modes/json-event.ts) 剥掉 `message_update` 里的 `partial` 快照，只留增量、usage 与工具调用 id/名称。`message_start` 提供初始消息，`message_end` 提供最终权威消息；中间不重复发送累计快照。
 - **退出码有语义。** `text` 模式下 `stopReason` 为 `error` / `aborted` 时写 stderr 并返回 1，`length` 时写截断提示并返回 1。
 - **信号处理器保留到 dispose 完成。** 注释说明是为了不在 MCP token 刷新中途被杀；重复信号才强杀。
 
@@ -2139,7 +2126,7 @@ finally: runtimeHost.dispose()
 
 [`runRpcMode()`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts:54) 的返回类型是 `Promise<never>`，末尾以 `return new Promise(() => {})` 挂住进程，靠信号或 stdin EOF 退出。
 
-**消息分三类，靠 `type` 区分：**
+**输入包括命令与扩展 UI 响应；输出包括命令响应、会话事件与扩展 UI 请求，靠 `type` 区分：**
 
 ```text
 stdin  ← { id?, type: "prompt" | "steer" | "abort" | ... , ... }
@@ -2153,104 +2140,426 @@ stdin  ← { type: "extension_ui_response", id, value | confirmed | cancelled }
 
 1. **不用 Node `readline`。** [`attachJsonlLineReader()`](../packages/coding-agent/src/modes/rpc/jsonl.ts) 自己按 `\n` 切分，注释写明原因：readline 还会在 JSON 字符串里合法的 U+2028 / U+2029 处断行。
 2. **扩展 UI 是代理的。** 扩展要弹选择框时，模式侧发 `extension_ui_request` 并把一个 Promise 存进 `pendingExtensionRequests`，等客户端回 `extension_ui_response` 再 resolve。这是 RPC 下 `ctx.hasUI` 为真的原因——有对话框能力，只是渲染在客户端。
-3. **关闭是三重闸门。** [`checkShutdownRequested()`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts:763) 要求 `inputReady && activeCommands === 0 && session.isIdle` 同时成立才真正退出；单个 SIGTERM 只触发一次优雅关闭，重复信号才强杀。
-4. **命令处理是并发许可、响应保序。** `prompt` 立即返回、响应在 preflight 成功后才发，其余命令 `await` 后返回；每条响应写完都 `await waitForRawStdoutBackpressure()`，避免管道阻塞时内存堆积。
+3. **扩展请求关闭有三重闸门。** [`checkShutdownRequested()`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts:763) 要求 `inputReady && activeCommands === 0 && session.isIdle` 同时成立才执行这条关闭请求。信号和 stdin EOF 则直接进入 shutdown()；信号处理中，单次信号启动或等待清理，重复信号可强制退出。
+4. **命令可并发，响应靠 id 关联。** 每行输入独立启动处理，不保证按请求顺序回复。prompt 不等待整次执行完成，而在 preflight 确认 started / queued / handled 后回复；其他响应按相应命令完成时机产生。stdout 队列保持写入调用顺序，但这不等于请求顺序。RPC 通过背压等待限制输出积压；prompt 的 preflight 回调直接发出响应，不应概括为每条响应都在同一位置 await 背压。
 
 [`RpcClient`](../packages/coding-agent/src/modes/rpc/rpc-client.ts:56) 是配套客户端：`spawn("node", [cli.js, "--mode", "rpc", ...])`，按请求 `id` 关联响应，事件通过监听器回调。它属于 SDK 便利层，不属于模式本身；跨语言集成时按 `docs/rpc.md` 的协议直接实现即可。
 
 ### 3.2.6 与旧版对照
 
-| 旧结论                                               | 1.5.2 状态                                                                                        |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| 三种模式（Interactive / Print / RPC）+ `RpcClient` | 成立。但 print 与 json 是同一函数；`--mode text` 不强制单次执行                                 |
-| InteractiveMode 基于 pi-tui 全屏渲染                 | 部分过时。现在有 regular 主屏与 fullscreen 备用屏，可运行时切换且组件树复用                       |
-| 各模式只负责 I/O 层                                  | 成立。需补两条隐性契约：`setRebindSession()` 与 stdout 接管                                     |
-| TUI 结构：Header / Messages / Editor / Footer        | 成立。需改成“滚动区 + 固定输入坞”，并补扩展可插入的 above/below 组件                            |
-| （旧版无）                                           | 新增：`toJsonEvent` 剥 partial、LF-only JSONL、RPC 扩展 UI 代理、关闭三重闸门、管道输入降级模式 |
+沿用旧笔记的模式分类；以下只列当前实现，不断言这些机制均晚于 v0.80.3 引入。
+
+| 旧笔记主题 | 当前源码应如何理解 |
+| --- | --- |
+| Interactive / Print / RPC | 三种实现；Print 同时支持 text 和 JSON。--mode text 不强制 Print。 |
+| 终端渲染 | regular 与 fullscreen 可切换，组件树可复用。 |
+| 模式层职责 | 输入、输出、扩展绑定、会话重绑及退出协调。 |
+| Print 生命周期 | 顺序完成给定消息序列，text 输出末条 assistant 正文。 |
+| RPC | JSONL 命令、响应、事件与 UI 代理；并发处理，响应由 id 关联。 |
+| stdout | main() 决定接管；协议输出使用独立写入队列及背压机制。 |
 
 ## 3.3 整体执行流程
 
-旧版把“启动”和“运行”画在同一张五阶段图里，1.5.2 需要拆开：启动流程每个进程一次，单次运行流程每个 prompt 一次，而后者在 `AgentHarness` 移出后明显变复杂了。
+本节只串起创建、执行与收尾，不展开私有方法和分支。
 
-### 3.3.1 启动流程
+CLI 初次启动会创建会话；会话替换也可能在同一进程内再次创建服务。
 
-以 `pi -p "hello"` 为例，从进程入口到进入某个模式：
+一次输入则可能触发多个底层 run，不能把进程、会话和 run 视为同一个生命周期。
+
+### 3.3.1 创建与启动概览
 
 ```text
-cli.ts / rpc-entry.ts
-  └─ setupCli()        title · PI_CODING_AGENT · 屏蔽 emitWarning · undici
-      └─ main(argv)
-          │
-          ├─ Phase 1  早退型子命令（不建 runtime）
-          │   ├─ auth / package / config / mcp 子命令
-          │   └─ Windows 自更新残留清理 · cleanupManagedInstall
-          │
-          ├─ Phase 2  参数与元信息
-          │   ├─ parseArgs → 诊断（error 直接退出）
-          │   ├─ --version · --export
-          │   ├─ resolveAppMode() + takeOverStdout()
-          │   └─ --fork / --session-id / rpc+@file 的互斥检查
-          │
-          ├─ Phase 3  启动期设置与会话选择
-          │   ├─ bootstrapSettingsManager (projectTrusted: false) → httpProxy
-          │   ├─ runMigrations(cwd)
-          │   ├─ startupSettingsManager → 首启向导（仅 interactive）
-          │   ├─ sessionDir = --session-dir ?? ENV ?? 设置默认
-          │   ├─ createSessionManager()
-          │   │     --fork / --session / --resume / --continue /
-          │   │     --session-id / --no-session / 默认新建
-          │   └─ getMissingSessionCwdIssue()
-          │         交互：选择器（continue / fork）；非交互：报错退出
-          │
-          ├─ Phase 4  createRuntime 闭包（可被会话替换重复调用）
-          │   ├─ 项目信任判定（可能交互询问）
-          │   ├─ SettingsManager.create(cwd, agentDir, { projectTrusted })
-          │   ├─ createAgentSessionServices()
-          │   │     └─ DefaultResourceLoader.reload()
-          │   │           ├─ loadProjectTrustExtensions → resolveProjectTrust
-          │   │           └─ 正式加载 extensions / skills / prompts / themes / AGENTS.md
-          │   ├─ 收集 diagnostics（trust · services · settings · extension errors）
-          │   ├─ resolveModelScope(--models)
-          │   ├─ buildSessionOptions(--model / --thinking / --tools / ...)
-          │   ├─ --api-key → ModelRuntime.setRuntimeApiKey()
-          │   └─ createAgentSessionFromServices()
-          │         └─ createAgentSession()  [sdk.ts]
-          │             ├─ 恢复或选择模型、思考等级
-          │             ├─ new Agent({ streamFn, convertToLlm, transformContext,
-          │             │             steeringMode, followUpMode, ... })
-          │             └─ new AgentSession({ agent, sessionManager, ... })
-          │                   ├─ 订阅 agent 事件 → _handleAgentEvent
-          │                   ├─ 六个投影/钩子装置
-          │                   └─ _buildRuntime() → 工具注册表 + ExtensionRunner
-          │
-          ├─ Phase 5  createAgentSessionRuntime(factory)
-          │   ├─ 持有 AgentSession + services，保存 factory 供后续替换
-          │   └─ 用真实设置重新应用 capability overrides / http 超时
-          │
-          ├─ Phase 6  元信息命令与模式分发
-          │   ├─ --help / --list-models → 打印后退出（需 runtime 才能列扩展 flag）
-          │   ├─ 读 stdin：非 rpc 时读；读到内容且为 interactive → 降级 print
-          │   ├─ prepareInitialMessage（@file + 管道内容）
-          │   ├─ initTheme
-          │   ├─ 非交互报告诊断；有 error 或无模型 → 退出
-          │   └─ rpc → runRpcMode · interactive → new InteractiveMode().run()
-          │      print/json → runPrintMode()
-          │
-          └─ Phase 7  清理
-              ├─ runtimeHost.dispose() → session.dispose() + settleCredentialWrites
-              └─ stopThemeWatcher() · restoreStdout() · killTrackedDetachedChildren
+CLI 进程入口
+  → main()：处理子命令、解析参数、选择模式
+  → 确定目标会话与 cwd
+  → createAgentSessionRuntime(factory)
+      → factory：准备设置、信任、模型与资源，解析 CLI 会话选项
+      → createAgentSessionFromServices()
+          → createAgentSession()：创建 Agent 与 AgentSession
+      → Runtime 持有创建结果与工厂
+  → 模式宿主：绑定扩展、订阅事件、开始接收或提交输入
+
+SDK 调用方
+  → createAgentSession(options)
+  → 持有 Session，自行提交输入、订阅事件与释放资源
 ```
 
-四处需要点明的安排：
+CLI 先选目标 cwd，再创建与目录有关的服务，避免恢复其他项目会话时误用启动目录的资源。
 
-1. **两个 SettingsManager。** [`main.ts:644`](../packages/coding-agent/src/main.ts:644) 的 `bootstrapSettingsManager` 以 `projectTrusted: false` 创建，只用来读 httpProxy 和后面算 `sessionDir`；[`main.ts:720`](../packages/coding-agent/src/main.ts:720) 才建正式的 `startupSettingsManager`。真正的项目设置要等 trust 判定之后，在 `createRuntime` 里才出现。
-2. **cwd 先定，服务后建。** [`main.ts:739`](../packages/coding-agent/src/main.ts:739) 到 [`main.ts:744`](../packages/coding-agent/src/main.ts:744) 之间只做会话选择，因为 `--session` / `--resume` 可能指向另一个项目。源码注释明确写了 `startupSettingsManager` 仅用于此阶段的 sessionDir 查找。
-3. **`--help` 与 stdin 都在 runtime 之后。** 帮助要列出扩展注册的 flag，所以必须先把扩展加载完；管道输入虽然会降级模式，但同样省不掉 runtime 的构建成本。这两条是同一个原因：**扩展与资源是帮助文本和输入语义的来源**。
-4. **Phase 7 的 dispose 会等凭证写完。** [`AgentSessionRuntime.dispose()`](../packages/coding-agent/src/core/agent-session-runtime.ts:415) 除了 abort 与 `session_shutdown`，还 `await modelRuntime.settleCredentialWrites()`（[`agent-session-runtime.ts:423`](../packages/coding-agent/src/core/agent-session-runtime.ts:423)），避免 OAuth 刷新到一半退出而丢掉新 token。
+默认 SDK 工厂也会补齐未传入的设置、资源加载器和会话管理器，因此绕过 CLI 不等于关闭资源发现。
 
-### 3.3.2 单次运行流程
+### 3.3.2 一次输入的执行概览
 
-每个 prompt 走一遍。旧版没有单独展开这一段，但它是 1.5.2 变化最大的地方。
+```text
+模式宿主或 SDK 提交输入
+  → AgentSession 处理输入、扩展命令、模板和排队
+  → 准备本次上下文、提示词与工具集合
+  → 委托 Agent 执行模型与工具循环
+      ↔ Session 通过回调参与请求准备和轮次处理
+      → 事件回流：会话处理、记录与宿主输出
+  → 必要时重试、压缩或续跑
+  → 会话执行收尾，发出 agent_settled
+```
+
+输入不一定启动模型请求：扩展可能直接处理它，运行期间的新输入也可能进入队列。
+
+底层 agent_end 表示一次 Agent run 的循环结束，会话层仍可能继续处理重试或续跑；agent_settled 表达会话层的收尾通知。
+
+具体完成与等待规则见 3.6 的“输入准备、运行后处理与完成边界”。
+
+### 3.3.3 会话替换与退出概览
+
+```text
+会话替换：校验目标并允许扩展取消
+  → 结束旧会话并通知扩展
+  → 工厂创建新 Session 与 Services
+  → Runtime 更新持有内容
+  → 模式宿主重绑订阅与 UI
+
+进程退出：取消并等待当前执行
+  → session_shutdown
+  → 释放 Session
+  → 等待凭证写入
+  → 模式与进程入口完成各自的终端、输出或信号清理
+```
+
+这是 CLI Runtime 的资源协调路径。
+
+直接持有 Session 的 SDK 调用方需要负责对应的生命周期管理；不能将 Runtime.dispose() 的完整行为直接等同于同步的 session.dispose()。
+
+### 3.3.4 与旧版对照
+
+| 旧笔记研究主题 | 当前概览中的位置 |
+| --- | --- |
+| 启动阶段与依赖创建 | 先确定目标会话，再准备服务并创建 Session。 |
+| 模式分发 | 创建后由模式绑定扩展、订阅事件和适配输入输出。 |
+| Agent 执行 | Session 准备输入，Agent 执行，事件回流到 Session 与宿主。 |
+| 重试与压缩 | 属于会话编排，可能使一次输入经历多个底层 run。 |
+| 会话切换与清理 | Runtime 稳定，Session 与 Services 可重建；退出另有资源收尾。 |
+
+## 3.4 SDK接入流程
+
+## 3.5 组件实现细节
+
+### 3.5.1 SettingsManager：配置管理
+
+源码：[`settings-manager.ts`](../packages/coding-agent/src/core/settings-manager.ts)，配套定义为 [`settings-schema.ts`](../packages/coding-agent/src/core/settings-schema.ts) 和 [`settings-defaults.ts`](../packages/coding-agent/src/core/settings-defaults.ts)。
+
+#### 主要职责
+
+SettingsManager 为一个工作目录管理配置的加载、合并、读取、修改和保存。
+
+它向其他组件提供策略参数，例如默认模型、自动压缩开关和重试次数；具体策略由 AgentSession、ModelRuntime、ResourceLoader 等调用方执行。
+
+它保留三份配置：
+
+| 数据 | 含义 |
+| --- | --- |
+| `globalSettings` | 用户级配置，文件存储下来自 `<agentDir>/settings.json`，通常是 `~/.pi/agent/settings.json`。 |
+| `projectSettings` | 当前加载的项目配置，文件存储下来自 `<cwd>/.pi/settings.json`。 |
+| `settings` | 全局与项目配置合并后的有效配置，也可叠加临时覆盖。 |
+
+项目配置优先于全局配置；普通嵌套对象递归合并，数组通常整体替换。
+
+`defaultTools` 另有规则：普通工具名列表替换继承集合，纯 `+name/-name` 列表则修改继承集合。
+
+内置默认值主要由具体 getter 补齐，并非加载时全部写入 `settings`。
+
+配置定义需要区分三个层次：
+
+| 定义 | 作用 |
+| --- | --- |
+| `SettingsSchema` | 集中声明主配置文件 `settings.json` 的内置字段、输入格式、说明和默认值元信息，并用于生成 JSON Schema；包含部分旧格式。 |
+| `Settings` | 从 Schema 推导并调整后的内部 TypeScript 类型，例如排除旧字段 `queueMode`、`websockets`，将 `skills` 收敛为字符串数组。 |
+| SettingsManager 的 getter | 提供实际运行值，包括默认值、部分校验、归一化和字段特有的优先级。 |
+
+例如旧配置的 `queueMode` 会迁移为 `steeringMode`。但加载过程只进行 JSON 解析与迁移，没有调用 SettingsSchema 完整校验；Schema 本身也允许额外字段。拼错的字段可能被保留，却不会产生预期作用。Schema 的 `default` 不会在这里自动填充配置，其他文件如 `models.json`、`auth.json` 也不属于它的范围。
+
+#### 对外主要方法
+
+**1. 创建实例。** 构造函数私有，通过工厂方法选择存储方式：
+
+| 方法 | 作用 |
+| --- | --- |
+| `SettingsManager.create(cwd, agentDir?, options?)` | 使用文件存储创建实例，并加载全局与项目配置。 |
+| `SettingsManager.fromStorage(storage, options?)` | 使用自定义 SettingsStorage。 |
+| `SettingsManager.inMemory(settings?, options?)` | 使用内存存储，无文件 I/O，适合 SDK 显式配置和测试。 |
+
+**2. 读取整体配置。**
+
+| 方法 | 作用 |
+| --- | --- |
+| `getSettings()` | 返回当前有效配置的深拷贝。 |
+| `getGlobalSettings()` | 返回用户级配置的深拷贝。 |
+| `getProjectSettings()` | 返回当前加载的项目配置的深拷贝。 |
+
+修改这些返回值不会更新 Manager。`getSettings()` 也不是填满默认值的完整运行参数，因此业务代码通常使用具体 getter。
+
+**3. 读取和修改具体配置。**
+
+按领域掌握代表方法即可：
+
+| 配置领域 | 代表方法 |
+| --- | --- |
+| 默认模型与思考等级 | `getDefaultProvider()`、`getDefaultModel()`、`setDefaultModelAndProvider()`、`getModelThinkingLevel()`。 |
+| 队列 | `getSteeringMode()`、`getFollowUpMode()` 及对应 setter。 |
+| 上下文管理 | `getCompactionSettings(model?)`、`setCompactionEnabled()`、`getBranchSummarySettings()`。 |
+| 重试与请求 | `getRetrySettings()`、`getProviderRetrySettings()`、`getHttpIdleTimeoutMs()`、`getTransport()`。 |
+| 工具与资源 | `getDefaultTools()`、`getPackages()`、`getExtensionPaths()`、`getSkillPaths()`。 |
+| 图片与 shell | `getBlockImages()`、`getImageAutoResize()`、`getShellPath()` 及对应 setter。 |
+| 界面 | `getTheme()`、`setTheme()`、TUI、编辑器和滚动条等配置方法。 |
+
+普通 setter 通常修改全局配置；项目级写入使用 `setProjectPackages()`、`setProjectExtensionPaths()` 等显式方法，并非每个字段都有项目 setter。例如项目已指定主题时，`setTheme()` 修改全局主题后，当前有效主题仍可能由项目配置决定。
+
+getter 也不全是简单取字段：`getCompactionSettings(model?)` 的 token 参数按“模型覆盖 → 普通配置 → 内置默认值”选择；`getCacheWarmingMode()` 只读全局配置，因为缓存预热会产生费用。
+
+#### 设计意图
+
+- **区分来源与有效值。** 保留全局和项目配置，才能在合并后仍明确应向哪一层保存；getter 集中处理字段的默认值与读取规则。
+- **存储可替换。** SettingsStorage 将读取与修改后写回封装在 `withLock()` 中，文件和内存实现共用配置管理逻辑。
+- **减少并发写入覆盖。** setter 先更新内存，再排队保存；写入时加锁读取最新文件，只合入已标记的修改字段，部分嵌套 setter 细化到子键。它不是任意深度的冲突合并，同字段修改仍可能覆盖。
+- **配置管理与行为执行分开。** Manager 提供配置，不通用广播变更或自动重建运行组件；某项修改何时生效，取决于调用方何时读取或显式同步。
+
+### 3.5.2 ModelRuntime：模型运行环境
+
+源码：[`model-runtime.ts`](../packages/coding-agent/src/core/model-runtime.ts)。
+
+#### 主要职责
+
+ModelRuntime 是 coding-agent 对底层 pi-ai 的应用层封装，统一组织模型目录、Provider 配置、凭证和实际请求。
+
+它实现 pi-ai 的 `Models` 接口，内部持有 `MutableModels`，通过组合与委托复用模型能力，具体厂商协议仍由 pi-ai 实现。
+
+```text
+createAgentSession()
+  → 创建或接收 ModelRuntime，查询模型与认证配置
+  → 将 modelRuntime.streamSimple 接入 Agent.streamFn
+
+Agent 发起请求
+  → ModelRuntime 解析本次认证并准备请求参数
+  → Provider.streamSimple()
+  → pi-ai 的厂商 API 实现
+```
+
+主要职责有四类：
+
+- **组织模型与 Provider。** 组合内置实现、models.json 配置、扩展注册和虚拟模型；查询并刷新模型目录。
+- **管理认证。** 提供认证状态查询、请求凭证解析、登录登出和临时 API key。
+- **提供请求入口。** 支持对话流与完整回复，也提供图片生成、分类和延迟响应操作。
+- **同步运行状态。** 维护可用模型与认证快照，在配置、目录或凭证变化后更新。
+
+它不执行工具循环、不保存会话历史，也不决定上下文压缩策略。会话初始模型的选择主要由 SDK 与模型解析逻辑完成；ModelRuntime 提供模型集合和请求能力。
+
+#### 对外主要方法
+
+**1. 创建、刷新与查询。**
+
+| 方法 | 作用 |
+| --- | --- |
+| `ModelRuntime.create(options?)` | 准备凭证、模型配置与目录存储，组装 Provider，并按选项执行初始刷新。 |
+| `refresh(options?)` | 重新加载模型配置、重组 Provider，刷新目录与可用性；可限定 Provider。 |
+| `getProviders()`、`getProvider(id)` | 查询 Provider。 |
+| `getModels(providerId?)`、`getModel(providerId, modelId)` | 查询对话模型。 |
+| `getModelsOfType()`、`getModelOfType()`、`getAllModels()` | 按类型或跨类型查询模型。 |
+| `getAvailable()`、`getAvailableOfType()`、`getAllAvailable()` | 异步查询具备使用条件的模型。 |
+| `getAvailableSnapshot()` | 同步读取已有的可用对话模型快照，不执行刷新。 |
+| `getError()` | 汇总配置、Provider 组合和可用性刷新相关错误。 |
+
+创建时可用 `credentials`、`modelsStore` 替换存储，`modelsPath: null` 跳过 models.json。`allowModelNetwork` 控制创建阶段是否联网刷新目录，默认不允许；`refreshOnCreate: false` 跳过初始刷新。即使不联网，内置静态目录仍然存在。
+
+模型“在目录中”和“当前可用”是不同概念。可用性主要依据 Provider 的认证条件判断，不保证每个模型的权限、额度或服务状态已经通过实际请求验证。
+
+**2. 认证与凭证。**
+
+| 方法 | 作用 |
+| --- | --- |
+| `hasConfiguredAuth(providerId)` | 同步读取认证配置快照。 |
+| `checkAuth(providerId, options?)` | 异步查询认证状态。 |
+| `getAuth(providerId或model, overrides?)` | 解析本次请求需要的认证信息。 |
+| `getProviderAuthStatus()`、`isUsingOAuth()`、`isUsingSubscription()` | 查询认证来源和方式。 |
+| `login()`、`logout()` | 登录或登出，并同步本地模型与认证状态。 |
+| `setRuntimeApiKey()`、`removeRuntimeApiKey()` | 设置或移除内存中的临时 key，不因此写入 auth.json。 |
+| `listCredentials()` | 查询凭证元信息。 |
+| `settleCredentialWrites()` | 等待已经开始的凭证写入完成或失败，供退出前收尾使用。 |
+
+`hasConfiguredAuth()` 与 `checkAuth()` 回答“是否具备认证条件”，`getAuth()` 则回答“这次请求实际使用什么认证信息”。快照查询不能代替请求时的认证解析。
+
+**3. 发起模型请求。**
+
+| 方法 | 作用 |
+| --- | --- |
+| `stream()`、`complete()` | 使用 API 特定参数请求对话模型。 |
+| `streamSimple()`、`completeSimple()` | 使用统一简化参数请求对话模型；Agent 主路径使用 streamSimple。 |
+| `generateImages()`、`classify()` | 图片生成与分类。 |
+| `streamDeferred()`、`fetchDeferred()`、`cancelDeferred()` | 获取或取消 Provider 支持的延迟响应。 |
+
+普通物理模型的请求路径是：规范化上下文 → `prepareRequest()` 查找 Provider、解析认证、应用 baseUrl 并合并 headers/env 等参数 → 调用 Provider。`completeSimple()` 等待对应流的 `.result()`，不另实现一套请求逻辑。
+
+这里私有的 `prepareRequest()` 准备认证与传输参数，和 Agent 的同名回调不是一回事；后者是宿主调整模型和上下文的接入点。
+
+**4. 注册 Provider 与虚拟模型。**
+
+| 方法 | 作用 |
+| --- | --- |
+| `registerProvider(id, config)` | 注册配置形式的扩展 Provider。 |
+| `registerNativeProvider(provider)` | 注册完整的 pi-ai Provider 对象。 |
+| `unregisterProvider(id)` | 移除扩展注册，仍可能保留内置或文件配置提供的 Provider。 |
+| `registerVirtualModel()`、`unregisterVirtualModel()` | 管理具有路由逻辑的虚拟模型。 |
+| `resolveModel()`、`getPhysicalModel()` | 将虚拟模型路由为实际物理模型，或查询非虚拟的对话模型。 |
+
+例如会话选中 my-router，本次请求由路由器选择 provider-A/model-X。`resolveModel()` 校验目标属于物理模型且具有认证配置，并限制思考等级符合目标能力；路由状态由调用方保存，不由 Runtime 保存到会话历史。
+
+#### 配套模块分工
+
+| 模块 | 作用及与 Runtime 的关系 |
+| --- | --- |
+| [`model-config.ts`](../packages/coding-agent/src/core/model-config.ts) | 加载支持注释的 models.json，执行 schema 校验，提供不可变配置快照；不创建可执行 Provider。 |
+| [`model-registry.ts`](../packages/coding-agent/src/core/model-registry.ts) | 面向扩展的兼容门面，大部分方法委托 Runtime；同步 getAvailable() 读取已有快照，不是另一套独立注册表。 |
+| [`model-resolver.ts`](../packages/coding-agent/src/core/model-resolver.ts) | 解析用户的模型名称、模式、范围和初始选择，处理匹配与歧义；不是虚拟模型的逐请求路由。 |
+| [`models-store.ts`](../packages/coding-agent/src/core/models-store.ts) | 实现 pi-ai 的 ModelsStore，提供文件与内存两种动态模型目录缓存；文件实现处理加锁与读取复用。 |
+| [`runtime-credentials.ts`](../packages/coding-agent/src/core/runtime-credentials.ts) | 在底层凭证存储上叠加临时 API key，并跟踪正在进行的凭证写入。 |
+| [`provider-composer.ts`](../packages/coding-agent/src/core/provider-composer.ts) | 将内置 Provider、文件配置和扩展配置组合为 Runtime 使用的 Provider。 |
+
+三个文件用途不同：`models.json` 是用户编写的模型与 Provider 配置，`models-store.json` 是程序维护的动态目录缓存，`auth.json` 保存认证凭证。
+
+#### 设计意图
+
+- **应用配置与通用模型能力连接。** Runtime 将 coding-agent 的配置、凭证和扩展接入 pi-ai，调用方无需自行组织厂商请求；无额外配置时保留原 Provider 的行为。
+- **请求时解析认证。** 会话创建后 token 可能过期，因此请求前重新解析认证与地址、headers 等参数，支持凭证刷新。
+- **异步刷新与同步快照并存。** 模型选择和界面可立即读取快照；异步刷新后更新状态，并通过序号避免旧刷新结果覆盖新状态。快照可能暂时滞后。
+- **凭证变化需要同步模型状态。** 同一 Provider 的登录、登出和临时 key 操作串行安排；修改凭证后更新目录与认证快照。若凭证已提交但同步失败，以 CredentialSynchronizationError 区分，不能据此认定凭证修改已回滚。
+- **退出前等待凭证写入。** OAuth 刷新可能消耗旧 token，宿主应等待已开始的新凭证写入结束，避免中途退出丢失结果；等待结束不代表所有写入成功。
+
+阅读主线可先跟踪 `create() → rebuildProviders() → refresh()` 和 `streamSimple() → prepareRequest() → getAuth() → Provider.streamSimple()`，再研究虚拟模型与并发同步细节。
+
+### 3.5.3 DefaultResourceLoader：资源发现与加载
+
+源码：[`resource-loader.ts`](../packages/coding-agent/src/core/resource-loader.ts)。
+
+DefaultResourceLoader 实现 `ResourceLoader` 接口，为 SDK 和模式宿主提供默认的资源发现与加载规则；调用方也可以提供自己的接口实现。
+
+#### 主要职责
+
+将文件、配置路径、资源包和扩展工厂组织成 AgentSession 可以使用的资源集合，管理以下六类资源：
+
+| 资源 | 加载结果与用途 |
+| --- | --- |
+| Extensions | 加载扩展工厂并收集注册信息，供 AgentSession 创建 ExtensionRunner，接入工具、命令和事件。 |
+| Skills | 技能元数据与路径，用于技能说明及 `/skill:name` 展开。 |
+| Prompt templates | 已解析模板，用于 `/模板名` 输入展开。 |
+| Themes | 主题对象，供终端界面使用。 |
+| 项目上下文文件 | 路径与正文，作为构建系统提示词的材料。 |
+| 系统提示词输入 | 自定义系统提示词及追加正文，交给提示词构建逻辑使用。 |
+
+它主要协调其他组件，而非自行实现所有文件解析：
+
+```text
+SettingsManager：提供资源配置
+  → DefaultPackageManager：解析包、目录与启用的资源路径
+  → 分类加载器：加载扩展、技能、模板、主题
+  → DefaultResourceLoader：合并、去重，记录来源与诊断
+  → AgentSession / 模式宿主：使用加载结果
+```
+
+加载扩展会执行扩展工厂，但后续生命周期事件与运行编排由 ExtensionRunner、AgentSession 负责。加载提示词材料也不等于已经构建最终系统提示词，更不意味着立即向模型发送这些内容。
+
+#### 对外主要方法
+
+**1. 构造实例：确定加载策略。**
+
+`new DefaultResourceLoader(options)` 保存策略、准备依赖并初始化空结果，不执行完整资源加载。
+
+主要选项如下：
+
+| 选项组 | 代表参数 | 作用 |
+| --- | --- | --- |
+| 基础环境 | `cwd`、`agentDir`、`settingsManager`、`eventBus` | 确定加载环境与共享依赖。 |
+| 显式资源 | `additionalExtensionPaths`、`additionalSkillPaths`、`extensionFactories` 等 | 指定额外路径，或直接提供扩展工厂。 |
+| 发现开关 | `noExtensions`、`noSkills`、`noPromptTemplates`、`noThemes`、`noContextFiles` | 控制默认资源发现或加载，具体规则按资源类别区分。 |
+| 结果覆盖 | `extensionsOverride`、`skillsOverride`、`agentsFilesOverride` 等 | 对默认加载结果进行替换或调整。 |
+
+`noSkills`、`noExtensions` 等不应统一理解为禁止任何该类资源；显式路径、内联工厂或结果覆盖仍可能提供资源。
+
+**2. `reload()`：执行完整加载。**
+
+```text
+必要时清除扩展加载缓存
+  → 可选的项目信任预加载与决策
+  → 重新加载设置
+  → 解析资源包、默认资源和显式路径
+  → 加载最终扩展集合
+  → 加载技能、模板和主题
+  → 加载上下文文件、系统提示词与追加正文
+  → 保存结果、来源信息和诊断
+```
+
+SDK 的约定是：未传入 ResourceLoader 时，`createAgentSession()` 创建默认实例并调用 reload；显式传入时，SDK 不自动调用 reload，调用方需要先准备好加载结果。
+
+**3. 各类 getter：读取当前加载结果。**
+
+| 方法 | 返回内容 |
+| --- | --- |
+| `getExtensions()` | 扩展集合、加载错误、警告与扩展运行时。 |
+| `getSkills()`、`getPrompts()`、`getThemes()` | 对应资源集合与诊断。 |
+| `getAgentsFiles()` | 上下文文件路径与正文。 |
+| `getSystemPrompt()`、`getAppendSystemPrompt()` | 自定义系统提示词与追加正文列表。 |
+| `getSystemPromptSource()`、`getAppendSystemPromptSources()` | 提示词输入对应的文件来源，如果存在。 |
+
+getter 不会每次重新扫描文件。资源集合通常直接引用内部结果，不是深拷贝，应作为加载结果读取。
+
+**4. `extendResources()`：补充扩展发现的资源。**
+
+接受带来源元数据的技能、模板和主题路径，合并去重后重新加载受影响的类别，不用于追加扩展代码。典型调用链是：
+
+```text
+AgentSession.bindExtensions()
+  → session_start
+  → resources_discover：扩展返回额外资源路径
+  → resourceLoader.extendResources()
+  → AgentSession 重建系统提示词
+```
+
+它与完整 reload 不同：下一次完整加载会重建资源集合，需要扩展再次参与发现。
+
+**5. `loadProjectTrustExtensions()`：信任决策前预加载。**
+
+这是类额外公开的方法，不属于基础 ResourceLoader 接口。它先将项目设置视为不受信任，再加载允许的用户/全局、临时 CLI 扩展与内联工厂，供外层进行信任决策；内置扩展延后到正式阶段。
+
+reload 只有收到 `resolveProjectTrust` 回调才执行这套预加载流程。它按信任范围限制来源，不是按是否声明 project_trust 处理器筛选扩展；加载器也不自行提供确认界面。
+
+#### 设计意图
+
+- **隔离资源来源与会话执行。** 用户目录、项目目录、资源包、显式路径和扩展发现的资源先组织成统一结果，AgentSession 无需分别处理每种来源。SDK 可通过替换 ResourceLoader 改变整套发现机制。
+- **区分发现、加载与使用。** 包管理器解析路径，分类加载器生成资源，Session 和模式宿主消费结果；不必在每次模型请求时重新扫描和解析。
+- **明确顺序与冲突。** 路径去重保留首次出现者；模板和主题按名称保留先出现者并记录诊断。扩展另有 replaceable 替换规则，其他冲突也可能记录为错误，不能统一理解为后加载者覆盖先加载者。
+- **保留资源来源。** SourceInfo 记录用户、项目、包或临时扩展等来源，供诊断与展示使用，而不只是返回一组无来源的对象。
+- **信任分阶段处理。** 项目扩展是会执行的代码，不能先全部加载再询问信任；预加载结果在正式阶段尽量复用。内置扩展延后加载，以便项目设置决定是否启用，避免提前执行后无法撤销初始化。
+
+不同上下文材料采用不同规则：上下文文件按全局、祖先目录到当前目录组织，每个目录按候选文件名顺序选择一个文件；自动发现 SYSTEM.md、APPEND_SYSTEM.md 时则优先选择可信项目的 `.pi/` 文件，否则回退到用户目录。显式提示词输入还可为文件或正文，因此不能笼统说项目资源总是覆盖全局资源。
+
+阅读主线可先跟踪 `constructor → reload → getXxx`，再看 `extendResources` 与 AgentSession 的 resources_discover 接线；包安装、主题解析与诊断细节按需深入。
+
+## 3.6 其他
+
+### AgentSession 的回调接入与请求投影
+
+以下六组接入由构造函数安装。其中工具前后回调直接接入会话处理，其余实现按需要组合已有回调：
+
+| 接入                                     | 位置                                                                                | 作用                                                                   |
+| ---------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `_installAgentToolHooks`               | [`agent-session.ts:713`](../packages/coding-agent/src/core/agent-session.ts:713)   | `tool_call` / `tool_result` 交给扩展；顺带归一化工具结果中的图片   |
+| `_installAgentRequestProjection`       | [`agent-session.ts:848`](../packages/coding-agent/src/core/agent-session.ts:848)   | 请求上下文取自投影；虚拟模型路由；阈值自动压缩                         |
+| `_installAgentNextTurnRefresh`         | [`agent-session.ts:959`](../packages/coding-agent/src/core/agent-session.ts:959)   | 轮间压缩、重算系统提示与工具装载                                       |
+| `_installAgentBoundaryHooks`           | [`agent-session.ts:947`](../packages/coding-agent/src/core/agent-session.ts:947)   | `turn_end` 边界事件，扩展可决定继续                                  |
+| `_installHiddenDeclarationsProjection` | [`agent-session.ts:1857`](../packages/coding-agent/src/core/agent-session.ts:1857) | 按 `prepareLoadout` 的隐藏集合过滤工具声明                           |
+| `_installAgentForcedPromptProjection`  | [`agent-session.ts:1877`](../packages/coding-agent/src/core/agent-session.ts:1877) | `before_agent_start` 的强制 prompt 只投影到请求的首条 system 消息，不写入 transcript |
+
+
+请求准备需要区分三个步骤：prepareNextTurn 在决定继续后的后续轮次刷新状态并按需压缩，首次轮次不调用；prepareRequest 在每次请求前采用 SessionManager 的当前投影并确定实际模型；transformContext 再执行扩展上下文处理、隐藏声明和强制提示词投影，随后 convertToLlm 转换消息。
+
+历史记录与请求视图可以不同。例如隐藏声明仍保存在 transcript 中以便恢复活动工具集合，但本次请求会过滤这些声明；强制提示词替换请求首部文本，而结构化提示词分段仍按自身规则记录。两者不应被概括为直接重写持久化历史。
+
+### 输入准备、运行后处理与完成边界
 
 ```text
 AgentSession.prompt(text, options)
@@ -2283,27 +2592,26 @@ AgentSession.prompt(text, options)
 
 三个关键点：
 
-**1. `agent.prompt()` 返回不等于结束。** `pi-agent-core` 的循环只跑到“没有工具调用、没有排队消息”为止；重试、溢出后的压缩重试、`agent_before_settle` 要求的继续，都由外层 `while` 再调一次 `agent.continue()`。所以 SDK 文档说 `prompt()` 要“包含自动重试”后才 resolve。
+**1. `agent.prompt()` 返回不等于结束。** `pi-agent-core` 按工具结果、队列和 finishTurn 决定是否继续，也可因错误或显式结束而返回；重试、溢出后的压缩重试、`agent_before_settle` 要求的继续，都由外层 `while` 再调一次 `agent.continue()`。所以 SDK 文档说 `prompt()` 要“包含自动重试”后才 resolve。
 
-**2. 运行前会先压缩。** [`_prepareRun`](../packages/coding-agent/src/core/agent-session.ts:1996) 开头用上一条 assistant 的用量做 `_checkCompaction`，避免把已经超限的上下文再发一次。这条和 `_handlePostAgentRun` 里的检查是同一函数，参数不同：运行前 `skipAbortedCheck = false`，所以被中止的响应也参与判断。
+**2. 运行前会检查是否需要压缩。** [`_prepareRun`](../packages/coding-agent/src/core/agent-session.ts:1996) 开头将上一条 assistant 交给 `_checkCompaction`，避免把已经超限的上下文再发一次。这条和 `_handlePostAgentRun` 里的检查是同一函数，参数不同：运行前 `skipAbortedCheck = false`，所以被中止的响应也参与判断。
 
-**3. 事件顺序：扩展 → 公开监听者 → 持久化。** [`_handleAgentEvent`](../packages/coding-agent/src/core/agent-session.ts:1164) 里 `_emitExtensionEvent()` 先跑，然后 `_emit()` 通知模式层，最后 `message_end` 时才 `sessionManager.appendMessage()`。所以扩展看到的事件早于落盘一步，但 `message_end` 返回后 transcript 一定已含该条。
+**3. 收尾通知不同于底层循环结束。** `_startRun()` 在底层调用后处理自动重试、压缩恢复和队列；agent_before_settle 处理器也可能请求继续。最终进入 `_emitAgentSettled()`，并处理收尾期间延后的动作。因此不能只监听 agent_end 就断定整个会话已空闲，也不应在可能继续执行的收尾回调中将当下状态当成永久完成。SDK 等待行为后续在 3.4 结合使用流程展开。
 
-还有一个与 3.1 呼应的细节：`_prepareRun` 发出的起始消息里，system 补丁可能排在最前。这不是“额外加一条提示词”，而是 3.1.3 里“会话是唯一事实源”的实现方式——提示词与工具装载的变化都以可回放的 system message 形式进入 transcript。
+### 事件转发与会话记录
 
-### 3.3.3 与旧版对照
+[`_handleAgentEvent()`](../packages/coding-agent/src/core/agent-session.ts:1164) 的普通事件处理顺序为：先交给扩展，再通知公开监听者，随后在 message_end 分支将适用的消息追加到 SessionManager。Agent 在调用这个监听器之前，已经按事件更新自身状态。
 
-| 旧结论 | 1.5.2 状态 |
-| --- | --- |
-| 五阶段一张图，启动与运行混写 | 需拆成启动流程与单次运行流程两条 |
-| Phase 2a 含 `AuthStorage` / `ModelRegistry` | 已并入 `ModelRuntime`；`AgentSessionServices` 只剩 6 项 |
-| 未提信任判定时机 | trust 在 `resourceLoader.reload()` 内部、正式资源加载之前 |
-| 未提 `--help` 位置 | `--help` / `--list-models` 在 runtime 之后，因为要列扩展 flag |
-| 未提 stdin 降级 | 管道输入把 interactive 改成 print，且发生在 runtime 之后 |
-| 未提运行后循环 | `_handlePostAgentRun` / `_runBeforeSettleBoundary` 是 1.5.2 的核心新增 |
-| Phase 5 清理 | 基本成立，需补 `settleCredentialWrites()` |
+例如收到 assistant 的 message_end 时，公开监听者可以看到更新后的 Agent 消息，但该事件对应的会话 entry 尚未在此分支追加。正常完成处理后，system、user、assistant、toolResult 和 custom 等适用消息才进入相应记录；bashExecution 与摘要等类型在其他路径记录。
 
-## 3.4 组件实现细节讨论
+这描述的是当前处理顺序，不保证每类消息都在这里持久化，也不表示每次通知都已经落盘。SessionManager 可以是内存模式，异常也可能中断处理。turn_end 的扩展边界则另通过 finishTurn 接入，不能将普通事件转发顺序泛化到所有扩展边界。
+
+### CLI 启动与资源收尾的补充
+
+- **启动设置分阶段创建。** bootstrapSettingsManager 使用 projectTrusted: false 读取全局代理设置；迁移后创建 startupSettingsManager，处理启动配置与会话选择。sessionDir 来自 CLI、环境变量或 startupSettingsManager。最终服务再按目标 cwd 和信任状态创建，不能把前两者都称为最终会话配置。
+- **创建工厂在 Runtime 工厂内部调用。** createAgentSessionRuntime() 先检查 cwd，再 await createRuntime(options)，最后构造持有结果的 Runtime。它不是先独立创建完会话、再启动另一个不相关的创建阶段。
+- **帮助与模型列表在运行时创建后处理。** main() 中 --help 可以包含扩展注册的 flag；--list-models 使用已经完成 provider 注册的模型运行时。stdin 内容也在这之后读取，但不能仅凭这个顺序推断它与帮助命令有同一个设计原因。
+- **退出等待凭证写入。** [`AgentSessionRuntime.dispose()`](../packages/coding-agent/src/core/agent-session-runtime.ts:415) 先 abort、发送 session_shutdown、清理 Session，再等待 modelRuntime.settleCredentialWrites()，避免 OAuth 刷新已消耗旧 token 而新凭证尚未写完就退出。终端、主题和输出清理由各模式及入口按自己的路径处理，不是所有模式共享一条完全相同的 finally。
 
 ---
 
