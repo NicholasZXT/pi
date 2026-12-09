@@ -179,9 +179,13 @@ export interface ContextEditEntry extends SessionEntryBase {
 	replacement: { content: ContextEditableContent } | null;
 }
 
+/**
+ * 这个类型就是 会话树 中每个节点的定义，它是一个联合类型
+ * 可以看出，它不仅包含了 message，还记录了各种类型的操作，用于重建会话
+ */
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
 export type SessionEntry =
-	| SessionMessageEntry
+	| SessionMessageEntry   // 这个类型就是 AgentMessage 的节点
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| UsageEntry
@@ -387,6 +391,14 @@ function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntr
 	return index;
 }
 
+/**
+ * SessionManager.fileEntries 数组中，存放的是所有分支混合在一起的 fileEntry 记录。
+ * 此方法就是根据传入的 leafId，从中反向遍历，查找出 leafId 所在分支的所有 fileEntry 记录数组。
+ * @param entries 对应 SessionManager.fileEntries
+ * @param leafId 
+ * @param byId 
+ * @returns 
+ */
 function buildSessionPath(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -466,6 +478,8 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 }
 
 /**
+ * 从 SessionManager.fileEntries 完整记录集合中，取得当前分支的 fileEntry列表，并应用最新压缩记录的保留规则。
+ * 
  * Build the active, compaction-aware session entry list.
  *
  * This follows the current leaf path. If the path contains compaction entries,
@@ -512,6 +526,8 @@ export function buildContextEntries(
 }
 
 /**
+ * 把一条选中的 entry 转换为运行时消息，并应用调用方为它选定的上下文编辑。
+ * 
  * Build the session context from entries using tree traversal.
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
@@ -540,6 +556,13 @@ export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry 
 	});
 }
 
+/**
+ * 组合上述方法，将分支、压缩、编辑和状态恢复组装起来。
+ * @param entries 
+ * @param leafId 
+ * @param byId 
+ * @returns 
+ */
 /** Build provenance-preserving, compaction-aware model context. */
 export function buildSessionProjection(
 	entries: SessionEntry[],
@@ -566,6 +589,7 @@ export function buildSessionProjection(
 		}),
 	);
 	return {
+		// entries 和 messages 不保证等长
 		entries: projectedEntries,
 		messages: projectedEntries.flatMap((entry) => entry.messages),
 		thinkingLevel,
@@ -992,7 +1016,11 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
+	// 这个列表存放的就是从 SessionFile 中解析得到的 FileEntry 列表，每个 FileEntry 就是会话树中的一个节点。
+	// 注意，这个列表里是当前 Session 所包含的 所有分支 的 FileEntry 列表 混合存放在一起的 -------- KEY
 	private fileEntries: FileEntry[] = [];
+	// 这个 Map 存放的是 fileEntries 中每个 FileEntry 的 id 和 非session类型的 FileEntry 的映射
+	// 构造过程在 _buildIndex() 方法里
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();

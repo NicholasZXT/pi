@@ -2539,6 +2539,462 @@ reload 只有收到 `resolveProjectTrust` 回调才执行这套预加载流程�
 
 阅读主线可先跟踪 `constructor → reload → getXxx`，再看 `extendResources` 与 AgentSession 的 resources_discover 接线；包安装、主题解析与诊断细节按需深入。
 
+### 3.5.4 SessionManager：会话记录与上下文重建
+
+源码：[`session-manager.ts`](../packages/coding-agent/src/core/session-manager.ts)。
+
+本节用“上下文重建”描述根据记录生成消息的过程；源码中的 Project/Projection 表示记录在本次上下文中的表现，不代表修改原始历史。
+
+#### 主要职责与边界
+
+SessionManager 保存会话记录树，管理当前分支位置，并从记录重建后续执行所需的上下文。
+
+它提供**文件持久化**和**内存**两种模式，也支持会话发现、恢复和派生。
+
+```text
+全部记录：消息、状态变化、摘要结果、编辑等
+  → 当前分支：沿 parentId 从根到当前位置的路径
+  → 重建上下文：按压缩和编辑规则选择、转换消息
+```
+
+它不调用模型、不执行工具，不决定何时压缩或生成摘要，也不自动调整 Agent 的运行配置。
+
+例如 appendCompaction 接收已经生成的摘要，build 方法负责使用该摘要重建消息，而非再次执行摘要请求。
+
+#### 核心数据结构与存储模型
+
+`FileEntry = SessionHeader | SessionEntry`。
+
+持久化时，每个 `FileEntry` 序列化为 JSONL 文件中的一行；加载后按记录顺序存入 `SessionManager.fileEntries`。
+
+Header 保存会话 ID、版本、cwd 和可选的来源会话，SessionEntry 保存树节点。
+
+| SessionEntry 类别 | 含义与上下文用途 |
+| --- | --- |
+| `message` | 普通运行时消息，包括 system、user、assistant、toolResult 等。 |
+| `model_change`、`thinking_level_change` | 记录选择变化，恢复模型与思考等级，不直接生成消息。 |
+| `compaction`、`branch_summary` | 保存已生成的摘要；重建时转换为摘要消息。压缩记录还可保存系统提示词与工具状态快照。 |
+| `context_edit` | 指定早先记录在上下文中的正文替换或省略规则。 |
+| `custom` | 扩展状态，不直接进入模型上下文。 |
+| `custom_message` | 扩展注入的上下文消息；display 控制展示，不决定是否进入上下文。 |
+| `usage`、`label`、`session_info` | 用量、标签、会话名称等，不直接生成模型消息。 |
+
+`SessionManager`内部主要字段的分工：
+
+| 字段 | 作用 |
+| --- | --- |
+| `sessionFile` | 持久化文件路径；有路径不等于文件已经创建。 |
+| **`fileEntries`** | 含 Header 的全部记录，**所有分支混合按追加顺序存放**。 |
+| `byId` | 非 Header 节点的 ID 索引，供父节点查找等操作使用。 |
+| `parentId` | 每条 SessionEntry 的父节点 ID，表达树关系。 |
+| `leafId` | 当前选择的位置；可以指向已有子节点的历史节点，并不要求是树的末端。 |
+
+例如列表的追加顺序与分支路径不同：
+
+```text
+fileEntries：[Header, U1, A1, U2, A2, U3, A3]
+
+parentId 表达的树：
+U1 → A1 ─┬→ U2 → A2
+         └→ U3 → A3
+
+leafId = A3 时，当前路径：[U1, A1, U3, A3]
+```
+
+存储没有按分支拆成多个列表，但 parentId 已保存分支关系；使用时沿父指针取路径，而不是截取文件中的连续区间。
+
+#### 对外主要方法
+
+**一、创建、打开与发现**
+
+| 方法 | 作用 |
+| --- | --- |
+| `SessionManager.create(cwd, sessionDir?, options?)` | 创建启用持久化的新会话。 |
+| `SessionManager.open(path, sessionDir?, cwdOverride?)` | 加载指定文件，恢复记录和索引。 |
+| `SessionManager.continueRecent(cwd, sessionDir?)` | 打开最近会话，没有则新建。 |
+| `SessionManager.inMemory(cwd?, options?, entries?)` | 创建不写文件的会话，可从外部记录初始化。 |
+| `SessionManager.forkFrom(sourcePath, targetCwd, ...)` | 复制源会话全部非 Header 记录，在目标 cwd 创建新会话。 |
+| `SessionManager.findById()`、`list()`、`listAll()` | 查找或列出会话信息。 |
+| 实例 `newSession()`、`setSessionFile()` | 重置实例管理的会话，或切换记录文件。 |
+
+这些是记录层操作，不自动重建模型服务、资源加载器或界面订阅；完整宿主中的会话替换由 AgentSessionRuntime 协调。
+
+**二、追加记录**
+
+| 方法 | 作用 |
+| --- | --- |
+| `appendMessage()` | 追加消息。 |
+| `appendModelChange()`、`appendThinkingLevelChange()` | 记录模型与思考等级选择。 |
+| `appendCompaction()` | 记录摘要、保留起点及当前系统状态。 |
+| `appendCustomEntry()`、`appendCustomMessageEntry()` | 分别保存扩展状态和参与上下文的扩展消息。 |
+| `appendContextEdit()` | 为活动分支上的早先消息追加编辑规则，不原地修改目标。 |
+| `appendUsage()`、`appendSessionInfo()`、`appendLabelChange()` | 保存用量、名称和标签。 |
+
+追加的共同路径是：创建 ID 并令 parentId 指向当前 leaf → 加入 fileEntries 和 byId → 更新 leaf → 按持久化规则写入。
+
+记录、索引与位置立即更新，不是所有操作都等到 build 时执行。
+
+**三、查询记录与结构**
+
+| 方法 | 作用 |
+| --- | --- |
+| `getHeader()`、`getSessionId()`、`getSessionFile()`、`getCwd()` 等 | 读取会话基本信息。 |
+| `getEntries()`、`getEntryCount()` | 全部非 Header 记录或数量，包含其他分支。 |
+| `getEntry(id)`、`getChildren(id)` | 查询节点与直接子节点。 |
+| `getLeafId()`、`getLeafEntry()` | 查询当前位置。 |
+| `getBranch(fromId?)` | 返回从根到指定节点或当前 leaf 的完整路径。 |
+| `getTree()` | 生成带 children 和标签的树形展示结构，详见后文。 |
+| `getSessionName()`、`getLabel()` | 读取名称或标签。 |
+
+getEntries 创建新数组，但 entry 对象仍共享；应通过追加接口改变记录语义，而非修改查询结果。
+
+**四、分支导航与派生**
+
+| 方法 | 行为 |
+| --- | --- |
+| `branch(id)` | 只将 leaf 移到已有节点，下一次追加形成它的新子节点，不删除任何分支。 |
+| `resetLeaf()` | 将位置移到所有记录之前，下一次追加创建新根。 |
+| `branchWithSummary()` | 移动位置，并追加已提供正文的分支摘要。 |
+| `createBranchedSession(id)` | 提取根到指定节点的一条路径，整理标签和父子关系，形成新会话，并让当前实例管理它。 |
+| 静态 `forkFrom()` | 复制整个源会话的记录树，返回新的 Manager；不是只提取一条路径。 |
+
+单独 branch 不写入位置切换记录。
+
+重新加载文件时，leaf 默认恢复为最后一条 entry；后续追加才通过新记录的 parentId 将选定路径体现在文件里。
+
+**五、上下文重建接口** 
+
+类中的 `buildContextEntries`、`buildSessionProjection` 和 `buildSessionContext` 传入当前实例的数据；
+
+主要算法在文件级函数中实现，下面分别说明输入与输出。
+
+#### 上下文重建的核心流程
+
+除单条记录转换外，几个文件级构建函数共用以下输入：
+
+| 参数 | 含义 |
+| --- | --- |
+| `entries: SessionEntry[]` | 全部非 Header 记录，可包含多个分支；实例方法传入 getEntries() 的结果，不是直接传含 Header 的 fileEntries。 |
+| `leafId?: string \| null` | 路径终点；null 明确表示空路径，省略时采用最后一条记录。当前实现找不到指定 ID 时也回退到最后一条记录。 |
+| `byId?: Map<string, SessionEntry>` | 可选的节点索引；未提供时根据 entries 建立，实例方法复用 this.byId。 |
+
+**（1）`buildSessionPath()`：全部记录 → 当前分支路径**
+
+```ts
+function buildSessionPath(
+    entries: SessionEntry[],
+    leafId?: string | null,
+    byId?: Map<string, SessionEntry>,
+): SessionEntry[]
+```
+
+确定终点后，沿 parentId 逐个查找父节点，收集“终点到根”的记录，再反转为“根到终点”。空路径返回空数组；父节点不存在时也停止回溯。
+
+函数不修改记录、不做压缩和编辑，只确定选中的分支。
+
+它将文件追加顺序与对话关系分开，使分支导航只需移动 leaf，下一次使用时再重建路径。
+
+**（2）`buildContextEntries()`：全部记录 → 压缩后参与重建的记录**
+
+```ts
+export function buildContextEntries(
+    entries: SessionEntry[],
+    leafId?: string | null,
+    byId?: Map<string, SessionEntry>,
+): SessionEntry[]
+```
+
+先调用 `buildSessionPath`，再取路径上最新的 compaction。没有压缩则返回整条路径；有压缩则输出：
+
+```text
+最新 compaction
+  + 从 firstKeptEntryId 开始、到 compaction 之前的保留记录
+  + compaction 之后的全部记录
+```
+
+最新 compaction 被放在结果首部，提供摘要与系统状态基线；压缩前保留区间中的普通 system 消息被排除，避免重复应用旧状态。firstKeptEntryId 指向 compaction 自身时，不保留它之前的记录。
+
+输出仍是 `SessionEntry[]`，可以包含状态、编辑和展示记录。设计上先决定范围，再由后续函数解释记录的消息贡献；旧历史仍保存在原集合中。
+
+**（3）`projectContextEntry()`：单条记录 + 已选定编辑 → 消息数组**
+
+```ts
+export function projectContextEntry(
+    entry: SessionEntry,
+    edit: ContextEditEntry | undefined,
+): AgentMessage[]
+```
+
+entry 是一条已选中的源记录，edit 是外层为它选择的编辑，不由此函数搜索。
+
+先通过 `sessionEntryToContextMessages` 转换基础消息，再应用编辑：无 edit 则保留；replacement 为 null 则返回空数组；有替换内容则对 user、assistant、toolResult、custom 替换 content，保留其他字段。
+
+assistant/toolResult 的字符串替换归一化为文本块数组。
+
+| 输入记录 | 无编辑时的消息贡献 |
+| --- | --- |
+| message | 原消息，必要时修复缺失 content 的旧数据格式。 |
+| custom_message | custom 消息。 |
+| 有正文的 branch_summary | branchSummary 消息。 |
+| compaction | 可选的 system 快照，加上 compactionSummary。 |
+| custom、模型变化、标签、编辑等 | 空数组。 |
+
+它只计算记录在上下文中的表现，不修改原记录。一条 entry 可贡献零条、一条或多条消息。
+
+**（4）`buildSessionProjection()`：全部记录 → 带源对应关系的上下文**
+
+```ts
+export function buildSessionProjection(
+    entries: SessionEntry[],
+    leafId?: string | null,
+    byId?: Map<string, SessionEntry>,
+): SessionProjection
+```
+
+输出结构为：
+
+```ts
+interface SessionProjection {
+    entries: { sourceEntry: SessionEntry; messages: AgentMessage[] }[];
+    messages: AgentMessage[];
+    thinkingLevel: string;
+    model: { provider: string; modelId: string } | null;
+}
+```
+
+处理分为五步：
+
+1. 从完整分支恢复模型与思考等级。模型变化和 assistant 消息都可更新模型，思考等级变化更新等级，后出现者生效；默认值为 null 和 off。
+2. 调用 `buildContextEntries`，选择压缩后记录范围。
+3. 从选中记录收集 context_edit，按 targetId 建 Map，同一目标后出现的编辑生效。不是扫描所有分支或所有历史编辑。
+4. 为每条记录保留 sourceEntry，并通过 `projectContextEntry` 计算消息。若保留范围跨过旧 compaction，旧记录仍在来源明细中，但不贡献摘要或系统快照，只有首部最新压缩记录贡献这些消息。
+5. 将各项 messages 展开，形成完整消息列表。
+
+输入 entries 是完整原始记录集合，输出 entries 是选中记录及其消息贡献，含义不同；输出 entries 与 messages **不保证等长**。编辑记录可能贡献零条消息，压缩记录可能贡献两条。
+
+设计上，状态恢复使用完整分支，消息选择使用压缩后的范围，避免早先的模型或等级设置因消息压缩而丢失；来源明细则让上层能追溯修改后的消息属于哪条记录。这里恢复的是记录层状态，虚拟模型选择等会话语义仍由外层专门处理。
+
+**（5）`buildSessionContext()`：全部记录 → 简化上下文**
+
+```ts
+export function buildSessionContext(
+    entries: SessionEntry[],
+    leafId?: string | null,
+    byId?: Map<string, SessionEntry>,
+): SessionContext
+```
+
+调用 `buildSessionProjection`，仅返回 messages、thinkingLevel 和 model，省去来源明细，不另写重建算法。
+
+输出 messages 仍是 `AgentMessage[]`，可包含摘要和自定义消息，后续还需 convertToLlm 与 Provider 适配才能成为实际请求。
+
+**调用关系与贯穿示例**
+
+```text
+buildSessionContext
+  └─ buildSessionProjection
+       ├─ buildSessionPath → 完整分支 → 恢复模型与等级
+       ├─ buildContextEntries → 压缩后记录范围
+       ├─ 收集当前范围内的最新编辑
+       ├─ projectContextEntry → 每条源记录的消息贡献
+       └─ 保留来源明细，并展开为完整消息列表
+```
+
+不是五个函数依次串联：`buildSessionProjection` 是协调者，`buildSessionContext` 简化其结果。
+
+```text
+追加顺序：[Header, S0, T, U1, A1, U2, A2, U3, A3, C, E, U4]
+
+树关系：
+S0 → T(high) → U1 → A1 ─┬→ U2 → A2
+                       └→ U3 → A3 → C → E → U4
+
+C：摘要正文，firstKeptEntryId = U3，systemMessage = 当前系统状态快照
+E：targetId = U3，replacement.content = 修改后的问题
+当前 leaf = U4
+```
+
+| 阶段 | 结果 |
+| --- | --- |
+| `buildSessionPath` | `[S0, T, U1, A1, U3, A3, C, E, U4]`，排除另一分支 U2/A2。 |
+| 完整分支状态恢复 | 等级为 high；模型按该路径上的模型变化或 assistant 记录恢复。 |
+| `buildContextEntries` | `[C, U3, A3, E, U4]`，以 C 为压缩后的新基线。 |
+| 收集编辑并转换 | C 贡献 system 快照和摘要；U3 使用 E 的正文；E 自身不生成消息。 |
+| `buildSessionProjection` | 消息为 `[system快照, 摘要, 修改后的U3, A3, U4]`，另保留五条来源明细；E 对应空消息数组。 |
+| `buildSessionContext` | 返回同一消息列表、模型与等级，省略来源明细。 |
+
+这个例子中两组数组恰好都是五项，不代表总是等长：没有 E 时，四条源记录可以贡献五条消息。原始 U3 和另一分支均仍保存在 fileEntries。
+
+#### getTree 与内部会话管理的区别
+
+getTree 将全部非 Header 记录组织成 `{ entry, children, label, labelTimestamp }` 节点，连接父子关系并按时间排序子节点，返回根节点数组。
+
+它不只包含消息节点，也包含其他操作与状态记录；原始 entry 仍共享，不修改 fileEntries。
+
+当前直接用于 InteractiveMode 的树形选择和 RPC get_tree 查询，可为用户选择跳转目标提供数据，但不执行跳转。
+
+branch 更新 leaf，getBranch/buildSessionPath 沿父指针回溯，内部上下文重建不依赖这份 children 展示结构。
+
+#### 设计思路与易混淆点
+
+- **保留历史，按选定路径使用。** 所有分支追加到同一列表，通过 parentId 表达关系；导航移动位置而非删除旧对话，使用时再提取当前路径。
+- **记录不全是待执行指令。** 消息和摘要包含已产生的结果，编辑记录包含解释规则，模型变化包含状态。追加立即更新索引、位置并按规则写入，不应概括为所有行为延迟到 build 执行。
+- **压缩分成摘要生成与上下文选择。** 上层先生成摘要，appendCompaction 保存结果及系统状态；build 方法使用它们省略旧消息，不调用模型，也不删除原始历史。
+- **编辑只改变上下文内容。** context_edit 追加在当前分支上，重建时替换正文或省略目标，不原地修改原消息，也不会自动撤销工具副作用。
+- **正常新会话延迟首次落盘。** 只有初始化记录时留在内存，出现 user/assistant 消息后首次写入已有记录，随后追加写入，避免空会话文件，也保留未完成首轮的用户问题。isPersisted 表示启用持久化，不保证文件已创建。
+- **记录保存不等于执行恢复。** 追加写入失败时撤销本次内存追加并恢复 leaf，避免后续引用未保存父节点；这不构成数据库事务或工具副作用恢复保证。正常追加不改旧记录，但迁移等路径仍会重写文件。
+
+与旧版 v0.80.3 Harness 的 Session 相同，核心思路都是追加式记录树、按路径重建上下文，旧版 appendCompaction 也接收已生成摘要，并非把摘要生成延迟到 build。旧版 Session 委托 SessionStorage，当前 SessionManager 自身包含文件、索引和树管理；这种相似性说明设计思路一致，不据此断定具体迁移来源。
+
+#### 补充专题：Label 是节点书签，LabelEntry 是标签修改记录
+
+Label 为会话树中的某个节点提供书签名称，方便识别、搜索和导航。
+
+例如给某条 assistant 消息标记“方案确定”，给另一条标记“实现完成”。
+
+它不是模型消息正文，也不是分支名称或整个会话的名称。
+
+```text
+U1 → A1 → U2 → A2
+     ↑         ↑
+  “方案确定”  “实现完成”
+```
+
+树形界面将标签显示在目标节点旁，支持标签编辑、搜索与只显示带标签节点；扩展也可以通过 `setLabel(entryId, label)` 设置标签。
+
+`SessionManager` 通过 `appendLabelChange(targetId, label)` 保存这次修改：
+
+```ts
+{
+    type: "label",
+    id: "L1",
+    parentId: "A2",
+    targetId: "A1",
+    label: "方案确定",
+    timestamp: "..."
+}
+```
+
+| 字段或对象 | 含义 |
+| --- | --- |
+| `parentId` | 本次修改记录位于会话树的哪里；追加时指向当前 leaf。 |
+| `targetId` | 标签实际贴在哪个节点上，不要求等于当前 leaf。 |
+| `LabelEntry` | 一次标签设置、改名或清除的历史记录，不直接改写目标 entry。 |
+| `labelsById` | 从全部标签记录计算出的“目标 ID → 当前标签”查询表。 |
+| `labelTimestampsById` | 当前标签最近一次设置时的时间，供界面按需展示。 |
+
+例如依次追加“A1 → 方案确定”“A1 → 最终方案”，历史中保留两条 LabelEntry，但 `getLabel("A1")` 返回“最终方案”。空字符串或 undefined 表示清除标签，查询表中删除对应项，历史记录仍保留。
+
+加载时 `_buildIndex()` 按追加顺序重建标签索引；运行中 appendLabelChange 在追加成功后立即更新索引。getTree 将索引中的当前标签附到目标树节点，界面无需每次绘制都扫描修改历史。
+
+标签不生成模型上下文消息，也不会把“方案确定”自动发送给模型。但 LabelEntry 本身是实际树节点，追加它会移动 leaf，后续消息可能以它为父节点：
+
+```text
+U1 → A1 → A2 → L1 → U3
+     ↑          │
+     └── targetId
+```
+
+因此提取分支路径时不能随意丢弃标签节点；转换为上下文消息时让它贡献空数组即可。若确实要从新会话路径中去掉标签记录，就必须重新连接父子关系。
+
+#### 补充专题：记录在树上，不代表所有状态都按当前分支恢复
+
+`SessionManager` 对不同状态采用不同的读取范围。
+
+关键不只在于 entry 位于哪条分支，还在于使用者遍历哪些记录、怎样解释它们。
+
+| 状态或内容 | 读取范围与解释规则 |
+| --- | --- |
+| 模型与思考等级 | buildSessionProjection 从根到当前 leaf 的完整路径恢复，不因消息压缩而丢失早先设置。 |
+| 上下文消息、摘要 | 沿当前路径，进一步应用最新压缩记录的保留规则。 |
+| context_edit | 从当前压缩后记录范围收集，同一目标最后出现的编辑生效；其他分支的编辑不参与。 |
+| 节点标签 | `_buildIndex()` 遍历全部 fileEntries 建立标签索引；运行时追加标签也直接更新该索引。 |
+| 会话名称 | getSessionName 从全部 fileEntries 末尾向前寻找最新 session_info，空名称表示清除。 |
+| 扩展自定义状态 | 由扩展决定；读取 getEntries 和 getBranch 会得到不同范围，SessionManager 不统一规定。 |
+
+例如在分支 A 上给共享节点设置标签，并添加一条上下文编辑，再切到不包含该编辑记录的分支 B：
+
+```text
+节点标签：仍可通过全会话标签索引读取
+正文编辑：不在 B 的有效路径中，不影响 B 的上下文
+会话名称：仍采用全会话最新名称，不自动回滚
+```
+
+因此，“切回历史位置”主要改变后续上下文与追加位置，并不等于将整个 Manager 的所有状态回滚到那个时刻。标签和名称属于当前实现中按全会话记录解释的展示状态，不是按分支自动隔离的状态。
+
+#### 补充专题：createBranchedSession 不只是复制一条路径
+
+`createBranchedSession(leafId)` 将根到指定节点的路径提取成新会话，并让当前 Manager 管理这个新会话。
+
+输入为源树中的节点 ID；持久化模式返回新文件路径，内存模式返回 undefined。
+
+源会话文件不被这次提取覆盖。
+
+其处理过程为：
+
+1. 通过 getBranch(leafId) 取得完整路径；目标不存在时抛错。
+2. 去掉路径上的旧 LabelEntry，为保留记录重新连接 parentId；普通保留记录沿用原 ID。
+3. 若 compaction.firstKeptEntryId 指向被去掉的标签节点，将该保留边界映射到标签之后的下一条保留记录；指向 compaction 自身的“不保留前文”语义保持不变。
+4. 创建新会话 ID 与 Header，保留 cwd；持久化模式用 parentSession 记录源文件路径。
+5. 从当前全会话标签索引中筛出目标仍在新路径上的标签，生成新 LabelEntry，保留标签最近修改时间，并接到新路径末尾。
+6. 替换当前实例的 fileEntries、会话 ID 等，重建索引；持久化模式已有 user/assistant 消息时写出新文件，否则继续延迟首次落盘。
+
+为什么不能简单过滤或复制？例如源路径包含：
+
+```text
+U1 → A1 → L1 → U2 → A2
+     ↑      │
+     └─ targetId
+```
+
+删除 L1 后，如果保留 U2.parentId = L1，U2 就成为找不到父节点的孤立记录。因此需要重新连接为：
+
+```text
+U1 → A1 → U2 → A2 → L2
+     ↑                │
+     └──── targetId ──┘
+```
+
+L2 是根据当前标签索引重新生成的记录，不是原封不动保留 L1。如果标签后来被改名或清除，新会话携带的是当前有效标签，而不是所选路径终点时的历史标签；即使最后一次标签修改发生在其他分支，只要目标在保留路径上，也可能被带入。
+
+压缩边界也需要同样维护。例如 C.firstKeptEntryId 原先指向 L1，过滤 L1 后应改为 U2，避免新上下文找不到保留起点。
+
+该方法生成的是经过整理的单路径新会话，不是原文件的连续切片，也不是无副作用的导出：当前实例会切换到新会话。
+
+相比之下，branch 只移动原会话的 leaf，静态 forkFrom 则复制源会话的全部记录树并返回另一个 Manager。
+
+#### 补充专题：存储抽象与数据库接入边界
+
+当前 pi-coding-agent 以本地 JSONL 文件作为内置会话持久化方案，另提供内存模式，没有可直接替换为 PG、Redis 等后端的 SessionStorage 接口。
+
+与旧版 Harness 的结构区别是：
+
+```text
+v0.80.3 Harness：
+Session → SessionStorage 接口 → JSONL / 内存实现
+
+当前 pi-coding-agent：
+AgentSession → 具体 SessionManager
+                ├─ 文件读写与会话发现
+                ├─ 记录树与索引
+                └─ 上下文重建
+```
+
+SDK 的 `sessionManager` 参数是具体的 `SessionManager` 类型；该类构造函数私有，没有 storage 注入参数，文件路径、同步读写及目录发现直接实现在类中。
+
+传入一个 `SessionManager` 实例只是选择会话对象，不等于注入可替换的持久化后端。
+
+数据库接入需要区分两个目标：
+
+| 目标 | 当前可行方式与边界 |
+| --- | --- |
+| 应用自行保存会话到数据库 | 可以从数据库读取 FileEntry 列表，通过 `SessionManager.inMemory(cwd, options, entries)` 初始化，再由应用自行保存记录与当前位置。保存时机、失败处理和一致性需要应用负责。 |
+| 数据库作为原生会话存储后端 | 当前没有现成替换点，需要调整 SessionManager 与调用方的依赖边界，处理异步数据库写入的完成语义，并重新考虑依赖文件路径的会话发现等能力。 |
+
+第一种属于应用层外部持久化，不是原生数据库后端。仅订阅消息事件也不保证覆盖标签、上下文编辑、模型变化等全部记录；若要恢复未追加新记录前的分支导航位置，还需处理 leafId 的单独保存与恢复。
+
+因此能从源码确认的是：当前实现没有保留旧版 SessionStorage 的存储可替换性，而是将会话语义与本地存储放在同一个具体实现中。不能进一步推断项目以后不准备支持其他存储；这是长期方向还是当前简化，需要设计文档或维护者说明。
+
 ## 3.6 其他
 
 ### AgentSession 的回调接入与请求投影
