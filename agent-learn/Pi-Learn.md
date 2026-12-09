@@ -2995,6 +2995,154 @@ SDK 的 `sessionManager` 参数是具体的 `SessionManager` 类型；该类构�
 
 因此能从源码确认的是：当前实现没有保留旧版 SessionStorage 的存储可替换性，而是将会话语义与本地存储放在同一个具体实现中。不能进一步推断项目以后不准备支持其他存储；这是长期方向还是当前简化，需要设计文档或维护者说明。
 
+### 3.5.5 System Prompt：系统提示词的构建与更新
+
+源码：[`system-prompt.ts`](../packages/coding-agent/src/core/system-prompt.ts)。
+
+本文件主要构建提示词、渲染文本和计算分段变化；文件发现与读取由 ResourceLoader 完成，不在这里加载 `SYSTEM.md` 或 `AGENTS.md`。
+
+#### 职责边界与主入口
+
+```text
+ResourceLoader.reload()
+  → 读取自定义提示词、追加正文、项目上下文和技能信息
+AgentSession._rebuildSystemPrompt()
+  → 收集资源、工具说明与 cwd，保存为构建选项
+system-prompt.ts
+  → 构建有序分段、完整文本或分段变化补丁
+```
+
+需要完整字符串时，文件级入口是 `buildSystemPrompt()`；需要结构化提示词时，核心入口是 `buildSystemPromptSections()`。
+
+`AgentSession` 正常执行主要使用后者并计算差量，而不是每次把完整文本追加到历史。
+
+当前包的 `src/index.ts` 没有将这些函数作为公开 SDK API 导出。
+
+#### 构建选项与各函数的作用
+
+输入 `BuildSystemPromptOptions` 描述本次构建所需材料：
+
+| 字段 | 作用 |
+| --- | --- |
+| `customPrompt` | 自定义前置提示词，替换默认身份、工具说明、规则与文档指引部分。 |
+| `forceSystemPrompt` | 强制使用的完整文本，不再自动拼接其他分段。 |
+| `selectedTools`、`hiddenTools` | 活动工具与本次隐藏声明的工具。 |
+| `toolSnippets`、`toolGuidelines` | 工具简短说明与使用规则。 |
+| `promptGuidelines` | 额外规则。 |
+| `appendSystemPrompt` | 在项目上下文、技能和 cwd 前追加的正文。 |
+| `contextFiles`、`skills` | 已加载的上下文文件和技能，不在本文件重新读取。 |
+| `cwd`、`sections` | 工作目录与调用方自定义分段。 |
+
+| 函数 | 输入 → 输出 | 作用 |
+| --- | --- | --- |
+| `normalizeBuildSystemPromptOptions()` | 构建选项 → 补齐字段的选项 | 为未提供的集合填入空数组、空对象等，复制可编辑的数据，供扩展调整；默认 selectedTools 为 read/bash/edit/write。 |
+| `buildSystemPromptSections()` | 构建选项 → `SystemPromptSections` | 组织有序分段，核心组装算法。 |
+| `buildSystemPromptState()` | 构建选项 → `{ content, sections? }` | 在完整强制文本与结构化分段之间选择。 |
+| `buildSystemPrompt()` | 构建选项 → 字符串 | 调用 buildSystemPromptState，再用 pi-ai 的 getSystemMessageText 渲染完整正文。 |
+| `diffSystemPromptSections()` | 旧分段、新分段 → 补丁或 undefined | 比较分段文本，表示新增、修改和删除。 |
+| 内部 `renderProjectContext()` | 文件路径与正文列表 → 字符串 | 按输入顺序包装项目指令。 |
+| 内部 `buildRules()` | 可见工具、工具规则、额外规则 → 字符串 | 组织规则，trim、跳过空值并去重。 |
+
+#### 提示词材料的发现与读取
+
+默认用户目录通常是 `~/.pi/agent/`，项目目录为 `<cwd>/.pi/`；自定义 agentDir 时使用相应目录。
+
+| 材料 | ResourceLoader 的选择规则 |
+| --- | --- |
+| 自定义系统提示词 | 显式 systemPrompt 优先，可为正文或文件路径；未提供时先查可信项目的 `.pi/SYSTEM.md`，再查用户目录的 `SYSTEM.md`。 |
+| 追加正文 | 显式 appendSystemPrompt 列表优先；未提供时先查可信项目的 `.pi/APPEND_SYSTEM.md`，再查用户目录的 `APPEND_SYSTEM.md`。 |
+| 项目上下文 | 由上下文文件发现逻辑提供有序列表，交给构建器逐个包装。 |
+| 技能 | 由技能加载器提供元数据与路径，构建时生成可用技能说明。 |
+
+`SYSTEM.md` 和 `APPEND_SYSTEM.md` 都是可选文件，Pi 不默认生成，需要用户或项目主动提供。
+
+两处 `SYSTEM.md` 都没有时，自定义提示词为 undefined，使用代码中的默认部分；自动发现追加文件时也只选择项目或用户的一份，不自动拼接两份。显式多份追加正文由 AgentSession 用空行连接后交给构建器。
+
+因此“资源层合并”是选择材料，“构建层合并”是组织材料，两者需要分开理解。
+
+#### 系统提示词的组装顺序
+
+**一、确定默认部分或自定义前置部分。**
+
+没有非空 customPrompt 时，构建四个代码中定义的默认分段：
+
+```text
+preamble：编码助手身份与任务
+tools：工具简短说明
+rules：工具使用规则及固定行为要求
+docs：Pi 文档、示例路径与阅读指引
+```
+
+tools 只列出 selectedTools 中未被 hiddenTools 隐藏、且具有 toolSnippets 的工具，随后附加可能存在其他工具的说明。
+
+这是提示词中的简短列表，不是完整工具参数 schema，后者通过工具声明路径进入请求。
+
+rules 依次汇总：根据 bash/PowerShell 与搜索工具组合生成的文件操作提示 → 各可见工具的规则 → promptGuidelines → 固定的简洁回答、清晰展示路径规则。trim 后按文本去重，保留首次出现者。
+
+有非空 customPrompt 时，仅令 preamble 为自定义正文，跳过默认 tools、rules、docs；后面的材料仍继续加入。因此 `SYSTEM.md` 替换的是默认前置部分，不等于替换最终完整提示词。想保留默认部分并补充要求，可使用 `APPEND_SYSTEM.md`。
+
+**二、追加其他材料。**
+
+| 分段 | 条件与内容 |
+| --- | --- |
+| `addendum` | appendSystemPrompt 非空时添加。 |
+| `project_context` | 有 contextFiles 时，按输入顺序包装路径与正文，不在这里做语义合并或去重。 |
+| `skills` | 有可用的 read/bash 读取方式，且技能格式化结果非空时添加。 |
+| `cwd` | 始终添加，反斜杠转换为正斜杠。 |
+| 自定义 sections | 最后应用，非空同名内容覆盖已有分段，新的名字追加。 |
+
+项目上下文的格式大致为：
+
+```xml
+<project_context>
+Project-specific instructions and guidelines:
+
+<project_instructions path="/project/AGENTS.md">
+文件正文
+</project_instructions>
+</project_context>
+```
+
+skills 分段列出技能名称、描述、文件位置和按需读取说明，不展开全部 SKILL.md 正文；disableModelInvocation 技能不列入。若 read/bash 活动但声明被隐藏，仍生成不点名工具的间接读取提示；两者均不活动则不生成技能分段。
+
+自定义分段名必须匹配 `^[a-z][a-z0-9_-]*$`，不能为 preamble。空内容被忽略，不表示删除默认分段。覆盖已有分段时沿用其位置，新分段追加到末尾。
+
+**三、包装分段并渲染文本。**
+
+preamble 保持普通正文，其他分段包装为同名标签。正常状态为 `{ content: "", sections: ... }`，`buildSystemPrompt` 用空行连接分段得到完整文本。
+
+`forceSystemPrompt` 不为 undefined 时，`buildSystemPromptState` 直接返回 `{ content: forceSystemPrompt }`，不构建其他分段，空字符串也是有效的强制替换。区别是：`customPrompt` 替换默认前置部分；`forceSystemPrompt` 指定完整正文。
+
+#### 分段变化、历史记录与请求文本
+
+普通执行路径先构建目标分段，再与历史 system 消息重放出的当前分段比较：
+
+```text
+历史重放出的当前 sections + 本次目标 sections
+  → diffSystemPromptSections(previous, current)
+  → 仅有变化时生成 system 消息补丁
+```
+
+| 比较结果 | 补丁内容 |
+| --- | --- |
+| 新增或正文变化 | `{ 分段名: 新正文 }`。 |
+| 旧分段在新结果中消失 | `{ 分段名: null }`。 |
+| 全部相同 | undefined，不追加提示词分段补丁。 |
+
+重放时按名称替换或删除分段，而非反复累加相同正文。
+
+工具增删另由 Agent 循环准备声明变化，不能把提示词中的 tools 分段与工具声明混为一谈。
+
+扩展 before_agent_start 可以修改构建选项，也可以返回完整 systemPrompt，后者成为 forceSystemPrompt。
+
+AgentSession 正常记录路径仍计算结构化分段补丁；专门的请求转换再将强制正文放到请求首条 system 消息，保留当前工具声明，并移除请求中的其他 system 消息。它改变本次请求文本，不直接把完整强制正文写入历史。
+
+设计上的关键是将材料读取、结构化组装、完整文本渲染和历史差量更新分开：既能保留可重建的提示词状态，也能在运行期间更新部分内容或采用扩展指定的完整文本。
+
+
+
+------
+
 ## 3.6 其他
 
 ### AgentSession 的回调接入与请求投影
