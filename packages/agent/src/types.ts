@@ -190,6 +190,8 @@ export type PrepareRequest = (
 
 export interface PrepareNextTurnContext extends AgentTurnContext {}
 
+// 注意，AgentLoopConfig 还继承自 SimpleStreamOptions，因此还包括了顶层接口的配置项，
+// 例如 onPayload, onResponse, onProviderStreamEvent 等回调
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
 

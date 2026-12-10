@@ -389,9 +389,9 @@ context.tools：实际能执行的工具，包括 execute 等实现
 | `runAgentLoop` | 对 prompts 准备工具差量，建立“历史 + 初始消息”的新数组；发出 agent_start、turn_start 和初始消息事件。 |
 | `runAgentLoopContinue` | 校验历史非空且不以 assistant 收尾；newMessages 为空，浅拷贝上下文对象；发出 agent_start、turn_start，不重发历史消息事件。 |
 
-两者进入同一个 `runLoop`，都开启新的 run，不恢复上次调用的局部变量。Continue 初始仍共享传入的消息数组；Agent 在调用前已复制顶层数组，直接使用低层 API 则需要留意这个差异。完整对比见 2.4.3。
+两者进入同一个 `runLoop`（`agent-loop.ts`），都开启新的 run，不恢复上次调用的局部变量。Continue 初始仍共享传入的消息数组；Agent 在调用前已复制顶层数组，直接使用低层 API 则需要留意这个差异。完整对比见 2.4.3。
 
-进入 runLoop 后，先读取一次 steering；第一次模型请求前仍会处理这批消息并对齐工具声明。因此 Continue 虽不追加初始 prompt，也可能新增工具声明或队列消息。
+进入 `runLoop` 后，先读取一次 steering；第一次模型请求前仍会处理这批消息并对齐工具声明。因此 Continue 虽不追加初始 prompt，也可能新增工具声明或队列消息。
 
 ### 2.3.3 单个 turn 的执行路径
 
@@ -581,6 +581,201 @@ Agent.abort 触发 controller，信号向模型、工具与部分回调传递。
 
 ---
 
+
+### 2.3.8 对外回调接口：分类、传递与 Agent 适配
+
+本节从宿主接入角度汇总回调，重点区分“谁提供函数”“谁传递函数”和“谁实际调用函数”。
+
+轮次回调的完整时序与设计见 2.4.2。
+
+#### 2.3.8.1 接口边界与总体分类
+
+`runLoop()` 是 `agent-loop.ts` 内部函数，公开入口是 `runAgentLoop()`、`runAgentLoopContinue()`；两个入口接收配置、事件出口和模型流函数，再交给内部循环。所谓无状态，是不保存跨 run 的实例状态，不代表执行期间没有局部状态或副作用。
+
+从整个底层执行链看，对外提供的函数分为以下几组：
+
+| 分类 | 接口 | 作用与实际调用层 |
+| --- | --- | --- |
+| 事件通知 | 独立参数 `emit` | 入口、循环及辅助函数发送生命周期、消息和工具执行事件。 |
+| 轮次准备与调度 | `prepareRequest`、`prepareNextTurn`、`finishTurn` | 循环更新运行状态，或取得结束、继续决定。 |
+| 工具干预 | `beforeToolCall`、`afterToolCall` | 工具辅助流程阻止执行或调整最终结果。 |
+| 请求消息转换 | `transformContext`、`convertToLlm` | 请求辅助函数整理 AgentMessage，再转换为模型可接受的 Message。 |
+| 动态输入 | `getSteeringMessages`、`getFollowUpMessages` | 循环在不同调度点向宿主获取待注入消息。 |
+| 动态凭证 | `getApiKey` | 请求辅助函数在每次模型请求前解析凭证。 |
+| 模型执行实现 | 独立参数 `streamFn` | 请求辅助函数调用它取得标准化 assistant 响应流。它是执行实现的注入点。 |
+| provider 请求回调 | `onPayload`、`onResponse`、`onProviderStreamEvent` | 由配置转交模型流函数及 provider 实现，循环本身不直接调用。 |
+
+除 `emit`、`streamFn` 是独立参数外，表中其余函数都通过 `AgentLoopConfig` 属性传入。
+
+`convertToLlm` 在底层配置中必填，Agent 则提供默认转换实现；其他列出的配置回调均可选。契约见 [`types.ts`](../packages/agent/src/types.ts)。
+
+`transformContext` 的返回数组用于本次请求转换，不会自动赋回 `currentContext.messages`；两个准备回调返回的 context 则会替换循环持有的运行上下文。消息转换与运行状态更新因此需要分别理解。
+
+工具定义自身还可以提供 `prepareArguments` 和必需的 `execute`，后者接收用于报告部分结果的 `onUpdate`。
+
+这些属于工具实现契约，不属于 `AgentLoopConfig` 的全局前后钩子；工具执行路径见 2.3.5。
+
+#### 2.3.8.2 事件通知与执行干预的区别
+
+`emit` 的类型是：
+
+```typescript
+export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
+```
+
+循环不会从它的返回值读取“结束”“继续”“阻止工具”等业务决定。因此应称为**事件通知接口，没有返回值决策协议**，而不能绝对称为“只读、无法影响执行”。
+
+例如，在 Agent 的 `turn_end` 监听器里调用 `agent.steer(message)`，监听器返回后循环再取 steering，可能因此进入下一轮；调用 `agent.abort()` 则发出协作取消信号。这些影响来自其他控制 API，不来自监听器返回值。
+
+此外，事件发送点会等待 `emit`，耗时会延迟后续步骤，异常可能打断正常事件链。事件参数也没有统一深拷贝或冻结，部分消息对象共享引用；接口并不提供强制不可变隔离，不应依赖修改事件对象来实施策略。
+
+策略回调则有明确的返回值协议：
+
+| 回调 | 调用位置 | 可通过返回值改变什么 |
+| --- | --- | --- |
+| `prepareNextTurn` | 已决定继续后、下一轮 turn_start 前；首次不调用。 | context、model、thinkingLevel，以及交给正常消息流程追加的 messages。 |
+| `prepareRequest` | 每次请求前，包括首次；本轮待输入消息已追加。 | context、model、thinkingLevel，不提供 messages 字段。 |
+| `finishTurn` | assistant 与工具结果完成后、turn_end 前。 | end、continue，或不返回决定以使用默认调度。 |
+| `beforeToolCall` | 参数准备、校验通过后，execute 前。 | block、reason，以及被阻止结果的 terminate 提示。 |
+| `afterToolCall` | 实际执行结束后，tool_execution_end 和结果消息前。 | content、details、structuredContent、isError、usage、terminate。 |
+
+工具前后钩子同样属于执行干预，区别在于作用范围是单次工具调用。未知工具、参数失败或被阻止的调用会跳过 execute 和 after；实际执行抛错并形成错误结果后，仍会进入 after。截断响应中的工具调用走专门的失败路径，不执行这两个钩子。
+
+`finishTurn` 的 continue 保证下一次模型请求，但不会与工具或队列已促成的请求叠加；error/aborted assistant 仍是硬退出。工具结果的 terminate 则只参与批次默认续跑规则，不等于直接结束 run。完整规则分别见 2.4.2、2.3.5。
+
+异常处理也不能一概而论：消息转换、队列取消息和凭证回调的契约要求不抛错并返回安全值；工具流程捕获部分异常并转换为错误结果；轮次回调或监听器异常可能使低层入口 reject，Agent 再尝试外层失败收尾，见 2.3.7。
+
+#### 2.3.8.3 配置对象如何携带回调向下传递
+
+疑问的典型例子是：`createLoopConfig()` 设置了三个 provider 回调，为什么 `runAgentLoop()` 没有三个同名形参？原因是它们属于一个配置对象的属性，而非独立实参。
+
+[`createLoopConfig`](../packages/agent/src/agent.ts:502) 返回的对象包含：
+
+```typescript
+onPayload: this.onPayload,
+onResponse: this.onResponse,
+onProviderStreamEvent: this.onProviderStreamEvent,
+```
+
+调用时，整个对象占据第三个实参位置：
+
+```typescript
+await runAgentLoop(
+    messages,
+    this.createContextSnapshot(),
+    this.createLoopConfig(options),
+    (event) => this.processEvents(event),
+    signal,
+    this.streamFunction,
+);
+```
+
+`runAgentLoop` 通过 `config: AgentLoopConfig` 接收它，再把对象传给 `runLoop` 的 `initialConfig`；内部用局部变量 config 维护运行配置。轮次准备更新模型等字段时也通过对象展开保留其余配置，不会因此丢掉这些回调。
+
+类型上，三个属性由继承关系进入 `AgentLoopConfig`：
+
+```text
+AgentLoopConfig extends SimpleStreamOptions
+  → SimpleStreamOptions extends StreamOptions
+    → StreamOptions extends ProviderRequestOptions<Model<Api>>
+```
+
+`onPayload`、`onResponse` 定义在 ProviderRequestOptions；StreamOptions 定义 onProviderStreamEvent，并重新声明 onResponse，补充它在消费响应体前调用的说明。见 [`pi-ai/types.ts`](../packages/ai/src/types.ts:161)。类型继承允许配置包含这些属性，运行时真正携带它们的是配置对象。
+
+最终，底层在 [`streamAssistantResponse`](../packages/agent/src/agent-loop.ts:439) 中调用：
+
+```typescript
+const response = await streamFunction(config.model, llmContext, {
+    ...config,
+    apiKey: resolvedApiKey,
+    identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+    signal,
+});
+```
+
+`...config` 将回调函数引用也放进请求 options，后面的字段覆盖对应属性。整条路径是：
+
+```text
+Agent 的回调属性
+  → createLoopConfig() 返回对象
+  → runAgentLoop(..., config, ...)
+  → runLoop(..., initialConfig, ...) 的局部 config
+  → streamAssistantResponse(..., config, ...)
+  → streamFunction(model, llmContext, { ...config, ... })
+  → provider 实现读取并调用回调
+```
+
+因此，“接受并传递回调”和“实际调用回调”是两项职责。若注入的 streamFunction 忽略某个选项，循环不会代替它触发相应回调。
+
+#### 2.3.8.4 三个 provider 回调的用途与层次
+
+这三个函数关注模型请求的协议细节，与 Agent 的 turn、message、tool 生命周期事件属于不同层次。
+
+| 回调 | 参数与时机 | 返回值及边界 |
+| --- | --- | --- |
+| `onPayload(payload, model)` | provider 请求体构建后、发送前，检查请求内容。 | 可同步或异步返回替换请求体；undefined 表示保留。因此不是只读观察接口。 |
+| `onResponse(response, model)` | 收到 HTTP 响应后、消费响应体流前，观察状态码、响应头等信息。 | void 或 Promise<void>，没有替换响应的返回值协议。 |
+| `onProviderStreamEvent(data, model)` | provider 流事件解析后、转换为 Pi 标准事件前，观察 adapter 提供的数据。 | void 或 Promise<void>；数据由 adapter 拥有，契约要求只读。不支持的 adapter 不调用它。 |
+
+上述触发仍取决于 streamFunction 和具体 adapter；不能把三个回调理解为由 runLoop 保证发生的生命周期节点，也不能把模型请求次数直接当成各回调的触发次数。
+
+```text
+prepareRequest                         确定运行上下文、模型与思考等级
+  → transformContext → convertToLlm    形成请求消息视图
+  → normalizeContext → getApiKey
+  → streamFunction
+      → onPayload                      观察或替换 provider 请求体
+      → onResponse                     观察 HTTP 响应信息
+      → onProviderStreamEvent          观察 provider 原始流事件
+  → 消费标准化 assistant 响应流
+      → emit message_start/update/end  通知 Agent 层消息进展
+```
+
+这表示接口所处的层次；provider 请求在后台产出流事件时，原始事件回调与外层标准化消息通知可以交错发生，并非先完成全部原始回调再发送全部消息事件。
+
+#### 2.3.8.5 Agent 对底层接口的适配
+
+Agent 除了在构造选项中接收回调、保存为公开属性，还通过 `createLoopConfig` 与事件处理完成三种适配。
+
+**一、单一事件出口适配为多个订阅者，并先更新实例状态。**
+
+```text
+底层 await emit(event)
+  → Agent.processEvents(event)
+      → 按事件更新 Agent.state
+      → 按注册顺序 await listener(event, signal)
+  → 底层继续执行
+```
+
+外部通过 `subscribe(listener)` 注册监听器，返回函数用于取消订阅。
+
+listeners 实际是 Set，重复注册同一函数引用不会增加第二份监听。
+
+`processEvents` 不只是转发：例如 message_end 先追加 state.messages，再通知监听器，因此监听器能看到更新后的实例状态。具体状态变化见 2.3.6。
+
+**二、取消息回调适配为消息队列 API。**
+
+| 底层接口 | Agent 安装的实现 | 宿主操作 |
+| --- | --- | --- |
+| `getSteeringMessages` | 从 steeringQueue 按当前模式 drain；特定 Continue 路径跳过首次读取。 | 调用 `steer(message)` 入队。 |
+| `getFollowUpMessages` | 从 followUpQueue 按当前模式 drain。 | 调用 `followUp(message)` 入队。 |
+
+宿主通过 Agent 使用时通常不直接提供这两个回调；直接调用底层入口时，则需要自行提供输入来源。读取时机和 all / one-at-a-time 模式见 2.3.4。
+
+**三、轮间准备接口适配参数。**
+
+低层只有 `config.prepareNextTurn(previousTurn)`；Agent 则提供：
+
+```text
+prepareNextTurn(signal?)
+prepareNextTurnWithContext(previousTurn, signal?)
+```
+
+两者同时配置时优先调用 prepareNextTurnWithContext，不会依次调用两个；包装层补入当前运行的 signal。其他轮次回调和工具前后钩子直接转交底层配置，provider 回调也作为属性转交，而非注册进 listeners。
+
+最后，`agent_end` 监听器仍属于本次运行的等待范围，完成后才进入 finishRun 并解除 waitForIdle。监听器内部不能等待当前 run 的 waitForIdle，否则运行等监听器、监听器又等运行完成，形成相互等待。完成边界见 2.3.7、2.4.5。
+
+---
 
 ## 2.4 实现细节讨论
 
