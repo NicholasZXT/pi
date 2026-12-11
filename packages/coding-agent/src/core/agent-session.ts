@@ -407,6 +407,7 @@ function getNextCycleIndex(
 }
 
 export class AgentSession {
+	// pi-agent-core 提供的 有状态Agent循环类
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -415,8 +416,14 @@ export class AgentSession {
 
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
+	// 事件Listener列表，添加入口在 subscribe() 方法里，在 _emit() 方法里被调用
+	// 而 _emit() 被封装在 _handleAgentEvent()中
+	// constructor() 里，直接调用底层 Agent.subscribe(this._handleAgentEvent) 进行注册
 	private _eventListeners: AgentSessionEventListener[] = [];
+
+	// 底层AgentLoop运行状态标识
 	private _isAgentRunActive = false;
+	// 表示当前有多少个 prompt() 调用正在执行 _preparePrompt()，尚未完成输入预处理。
 	private _promptPreflightCount = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
@@ -463,6 +470,8 @@ export class AgentSession {
 	private _lastActivityOutcome: AgentActivityOutcome = "completed";
 	private _isBeforeSettle = false;
 	private _abortDuringBeforeSettle = false;
+	// 此字段用于表示 AgentSession 当前这次运行已经结束了执行和自动续跑，进入收尾通知阶段。
+	// 具体来说，就是底层的 Agent 运行完毕，但是当前的 AgentSession 还没执行完的这段时间。
 	private _isEmittingAgentSettled = false;
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
 
@@ -1139,7 +1148,9 @@ export class AgentSession {
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
+		// 此字段只在这里设置为 true
 		this._isEmittingAgentSettled = true;
+		// 上面两个字段的设置，表示底层的AgentLoop已经执行结束，上层AgentSession正在执行收尾阶段：分发结束通知。
 		try {
 			const aborted = this._agentRunAbortRequested;
 			await this._extensionRunner.emit({ type: "agent_settled", aborted });
@@ -1148,6 +1159,7 @@ export class AgentSession {
 			this._isEmittingAgentSettled = false;
 		}
 
+		// 这里 splice(0) 取走当前批次，同时清空共享数组。
 		const deferred = this._deferredSettledActions.splice(0);
 		if (deferred.length > 0) {
 			try {
@@ -1161,6 +1173,9 @@ export class AgentSession {
 	}
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
+	// 注意这里的写法是一个 值为箭头函数的 实例字段，而不是方法定义，
+	// 目的为了让 _handleAgentEvent 作为回调传递后，this 仍然指向当前 AgentSession 实例，
+	// 箭头函数在实例初始化时捕获 this，后续无论怎样调用，始终使用该 AgentSession 实例。
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
@@ -1935,12 +1950,13 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
-	 * Start a run from a user or custom message. The session counts as busy from here on, so
+	 * Staprivate async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {rt a run from a user or custom message. The session counts as busy from here on, so
 	 * messages sent while before_agent_start handlers run are queued into this run instead of
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+		// 同步设置当前 Agent Active 状态
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
@@ -1988,6 +2004,14 @@ export class AgentSession {
 	}
 
 	/**
+	 * 内部主线逻辑如下：
+	 * 检查运行前是否需要压缩
+		→ 发出 before_agent_start
+		→ 根据最终模型限制处理图片
+		→ 组装用户消息和附加消息
+		→ 更新工具集合与提示词
+		→ 返回起始消息数组
+	 * 
 	 * Prepare a run and return its starting messages: compact first when needed, emit
 	 * before_agent_start, apply the run's prompt options and tool loadout, and build the starting
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
@@ -2151,6 +2175,17 @@ export class AgentSession {
 	}
 
 	/**
+	 * 内部执行主线：
+	 * prompt(text, options)
+		├─ 正在发送 agent_settled → 延后执行
+		├─ 命中扩展命令 → 执行命令并返回
+		├─ 手动压缩或分支摘要进行中 → 拒绝输入
+		└─ _preparePrompt()
+			├─ 扩展消费输入 → 返回
+			├─ 正在运行 → 入队并返回
+			└─ 生成运行触发信息
+					→ _startRun()
+	 * 
 	 * Send a prompt to the agent.
 	 * - Handles extension commands (registered via pi.registerCommand) immediately, even during streaming
 	 * - Expands file-based prompt templates by default
@@ -2160,11 +2195,16 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		// agent_settled 通知期间，有处理器请求启动下一次运行时，先完成当前通知，再执行新请求，避免运行流程重入。
+		// agent_settled 设置位置在 _startRun() 末尾finally 里的 _emitAgentSettled() 方法的开头。
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
 		}
+		// 先处理扩展注册的命令（以 / 开头）
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		// 输入分派结果通知回调，不参与 AgentSession 的运行决策。
+		// 主要供 RPC 模式使用：输入被接受后，立即告诉调用方它走了哪个分支，无须等待整次 Agent 运行结束。
 		const preflightResult = options?.preflightResult;
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
@@ -2185,13 +2225,17 @@ export class AgentSession {
 
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
+		// 表示当前有多少个 prompt() 调用正在执行 _preparePrompt()，尚未完成输入预处理。它不是累计调用次数，也不是排队消息数量。
+		// 具体用途是：在异步预处理期间阻止会话树导航，避免当前分支被切换。this.navigateTree() 方法中会检查此计数。
 		this._promptPreflightCount++;
 		let trigger: BeforeAgentStartTrigger | undefined;
 		try {
 			trigger = await this._preparePrompt(text, options);
 		} finally {
+			// finally 保证无论准备成功、提前返回还是抛错，this._promptPreflightCount 计数都会减少
 			this._promptPreflightCount--;
 		}
+		// --------------- 开始执行 --------------
 		if (trigger) await this._startRun(trigger, () => preflightResult?.("started"));
 	}
 
@@ -3758,6 +3802,16 @@ export class AgentSession {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
 	}
 
+	/**
+	 * 内部主线如下：
+	 	创建内置工具定义，或采用调用者提供的替代工具
+			→ 从 ResourceLoader 取得已加载的扩展
+			→ 创建 ExtensionRunner
+			→ 回填 extensionRunnerRef.current
+			→ 将会话操作绑定给扩展
+			→ _refreshToolRegistry()
+	 * @param options 
+	 */
 	private _buildRuntime(options: {
 		activeToolNames?: string[];
 		flagValues?: Map<string, boolean | string>;

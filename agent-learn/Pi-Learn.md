@@ -2434,6 +2434,371 @@ CLI 先选目标 cwd，再创建与目录有关的服务，避免恢复其他项
 
 ## 3.4 SDK接入流程
 
+本节说明 SDK 如何创建并驱动会话，保留工厂装配和执行主线。
+
+AgentSession 的构造、输入分流、并发保护与收尾机制统一放在 [3.5.6 AgentSession](#agent-session-details)；系统提示词的构建与更新见 3.5.5。
+
+### 3.4.1 SDK入口与整体调用关系
+
+入口是 [`sdk.ts`](../packages/coding-agent/src/core/sdk.ts) 的 `createAgentSession()`。
+
+SDK 调用方可绕过 CLI 参数处理和 TUI，自行创建、驱动、监听会话。
+
+```text
+createAgentSession(options)
+  → 准备基础组件、恢复状态、计算初始策略
+  → new Agent(...)：注入消息转换、模型请求及扩展回调
+  → new AgentSession(...)：接入事件、生命周期、工具和提示词配置
+  → 返回 { session, extensionsResult, modelFallbackMessage }
+
+调用方执行 session.prompt(text, options)
+  → 输入分流与运行准备
+  → agent.prompt(messages)
+  → 按需 agent.continue()
+  → 会话层收尾通知
+```
+
+| 对象 | 本节关注的职责 |
+| --- | --- |
+| `createAgentSession()` | 选择和连接组件，确定初始状态，创建 Agent 与 AgentSession。 |
+| 底层 `Agent` | 执行模型与工具循环，维护执行状态和消息队列。 |
+| `AgentSession` | 管理输入、历史、请求上下文、重试、压缩和扩展，组织完整会话运行。 |
+
+工厂中的回调定义不等于当场执行。例如 `streamFn` 在后续模型请求时调用，`transformContext` 在请求上下文转换时调用。
+
+创建工厂没有调用 `agent.prompt()`，不会在这里启动一次对话运行。
+
+### 3.4.2 createAgentSession()：恢复状态与组装组件
+
+#### 执行步骤
+
+| 阶段 | 主要操作 |
+| --- | --- |
+| 基础组件 | 确定 `cwd`、`agentDir`；复用传入的 `ModelRuntime`、`SettingsManager`、`SessionManager`、`ResourceLoader`，缺失时创建默认实现。 |
+| 资源加载 | 只有工厂自己创建 DefaultResourceLoader 时才调用 `reload()`。 |
+| 上下文恢复 | 调用 `sessionManager.buildSessionContext()`，取得当前分支的消息与思考等级；另从分支解析模型选择。 |
+| 初始配置 | 确定模型、思考等级，计算工具选择策略。 |
+| 运行时回调 | 定义消息转换、请求出口、provider 事件、扩展上下文处理和缓存预热逻辑。 |
+| 创建 Agent | 注入初始状态、回调、队列模式和请求配置。 |
+| 记录元数据 | 新会话记录初始模型和思考等级；已有会话缺少思考等级记录时补写。 |
+| 创建会话 | 创建 `AgentSession`，继续完成会话层装配，再返回结果。 |
+
+`cwd` 的优先级是显式参数、传入 `SessionManager` 的 cwd、进程 cwd。
+
+调用方自行传入多个组件时，应使这些组件的工作目录和配置保持一致；工厂不是所有外部组件的重新配置器。
+
+#### 状态恢复与初始配置
+
+模型选择顺序是：显式 `options.model` → 尝试恢复分支中的选择 → `findInitialModel()` 按配置与可用模型选择。恢复时要求模型存在且 provider 已配置认证；恢复失败可以回退，并返回提示信息。找不到模型时仍可创建会话，普通 prompt 在输入检查时再报错。
+
+模型选择不能只看最后一条 assistant 消息：虚拟模型选择可能路由到不同的实际模型，assistant 记录的是实际回答的模型，虚拟选择需要通过 `model_change` 记录恢复。工厂向 `findInitialModel()` 传入的是空 `scopedModels`；`options.scopedModels` 另交给 AgentSession 用于模型切换。
+
+思考等级的顺序需要区分新旧会话：
+
+| 情况 | 选择顺序 |
+| --- | --- |
+| 显式指定 | 使用 `options.thinkingLevel`。 |
+| 已有消息且未显式指定 | 有等级记录则恢复；没有则使用全局默认或内置默认。 |
+| 新会话且未显式指定 | 模型专属配置 → 全局默认 → 内置默认。 |
+
+最终按模型能力限制等级；没有模型时设为 `off`。已有会话缺少等级记录时，代码先选择全局或内置默认，因此不会再进入模型专属默认的分支。
+
+`hasExistingSession` 检查的是重建后的消息是否非空，不是会话文件是否存在。默认创建新 SessionManager，不自动寻找上次会话；恢复已有会话应传入相应 manager。源码注释中的 `continueSession: true` 示例与当前 options 接口不一致，应以接口和执行代码为准。
+
+#### 工具策略与实际工具装配
+
+工厂先计算策略，`AgentSession` 再建立实际工具集合：
+
+| 配置结果 | 含义 |
+| --- | --- |
+| `initialActiveToolNames` | 初始希望启用的工具名称。 |
+| `allowedToolNames` | 显式允许范围。 |
+| `excludedToolNames` | 排除范围。 |
+| `usesDefaultTools`、`defaultToolModifiers` | 恢复与重载时如何处理默认工具。 |
+
+例如 `tools: ["read", "bash"]` 是显式名单；`tools: ["-bash"]` 是在默认选择上移除 bash，两者不能等同。修改项与普通名单不能混用。MCP 还有“保留注册供其他工具调用”和“直接向模型声明”的区别，不能只根据初始活动名称推断全部可调用工具。
+
+`noTools: "builtin"` 抑制默认内置选择，但保留扩展、自定义工具的默认启用路径；`"all"` 在没有显式选择时关闭全部工具。排除策略在允许策略之后应用。最终注册、包装、exposure 规则和历史工具恢复由会话层处理。
+
+#### 创建 Agent 的关键注入项
+
+| 注入项 | 作用 |
+| --- | --- |
+| `initialState.messages` | 使用恢复的历史消息。初始 `systemPrompt` 为 `""`、`tools` 为 `[]`，后续由会话层准备。 |
+| `convertToLlm` | 将 coding-agent 自定义消息转为模型消息，并按当前 `blockImages` 设置替换图片内容。 |
+| `streamFn` | 构建请求选项，经 ModelRuntime 发请求，并接入缓存预热。 |
+| `transformContext` | 调用当前 ExtensionRunner 的上下文处理。 |
+| `onPayload`、`onResponse`、`onProviderStreamEvent` | 接入 provider 请求和响应相关扩展事件。请求 headers 另在请求选项中处理。 |
+| 队列模式、transport、thinking budgets 等 | 初始化底层 Agent 的执行策略。 |
+
+`extensionRunnerRef` 解决创建顺序问题：先创建共享对象，Agent 回调捕获它；随后 `AgentSession` 创建 `ExtensionRunner` 并写入 `current`。回调执行时读取当前 runner，扩展重载也可以更新这个引用。
+
+部分设置在运行时读取，例如图片屏蔽设置和每次请求的部分超时、重试设置；其他设置先在构造时赋给 Agent，不能一概视为动态读取。
+
+CacheWarmer 用于提示词缓存预热。普通会话请求与压缩、摘要请求用 session ID 区分，避免摘要请求替换会话的预热目标。`markRuntimeStreamFunction()` 标记该流函数自行通过 ModelRuntime 解析认证，摘要路径据此避免重复传入预解析凭证，尤其避免 OAuth 凭证被误作显式 API key。
+
+### 3.4.3 会话构造与扩展启动概览
+
+工厂把底层 Agent 和基础组件交给 `AgentSession`。
+
+构造函数订阅 Agent 事件、安装生命周期回调，并建立扩展运行环境、工具集合和提示词配置。使用默认工具策略时，还会根据历史声明恢复活动工具。
+
+构造完成不等于完整扩展启动：后续 `bindExtensions()` 绑定宿主能力并发送 `session_start`。
+
+构造步骤、关键函数和回调职责见 [3.5.6.1](#agent-session-details)。
+
+### 3.4.4 输入与运行概览
+
+```text
+session.prompt(text, options)
+  → 根据当前阶段处理、拒绝、入队或延后输入
+  → 需要新运行时进入 _startRun()
+  → agent.prompt(messages)，按需 agent.continue()
+  → 会话层收尾与 agent_settled 通知
+```
+
+调用 prompt 不一定发起模型请求。新运行包含自动重试与恢复；底层 `agent_end` 也不等于整个会话调用完成。
+
+不同输入分支的返回时机见 3.5.6.2，状态保护、RPC 输入结果通知和结束通知机制分别见 3.5.6.3—3.5.6.5。
+
+`_startRun()`、请求准备和扩展执行的内部机制尚未研究完，后续继续扩充 3.5.6，避免将实现细节反复加入 SDK 接入概览。
+
+### 3.4.5 AgentSession 的回调接口与底层 Agent 接线
+
+本节说明宿主、扩展和底层 Agent 之间如何连接回调。
+
+底层接口的通用契约见 2.3.8，三个轮次回调的执行规则见 2.4.2；会话内部的输入与收尾机制见 3.5.6。
+
+#### 接口分类与职责边界
+
+需要先区分三层接口：
+
+| 层次 | 接口形式 | 谁提供、谁调用 |
+| --- | --- | --- |
+| `AgentSession` 公开接口 | `subscribe(listener)`、操作参数中的回调、`bindExtensions(bindings)` | 宿主应用提供函数，由 Session 或其绑定的运行时调用。 |
+| 扩展事件处理器 | 扩展通过 `pi.on(event, handler)` 注册 | 扩展提供函数，`ExtensionRunner` 分发，Session 或 SDK 使用结果。 |
+| 底层 Agent 接入点 | `beforeToolCall`、`finishTurn`、`transformContext` 等属性，以及 `Agent.subscribe()` | Session 或 SDK 安装适配函数，由 Agent 及其底层执行链调用。 |
+
+例如扩展注册 tool_call 处理器时，这个 handler 不会原样赋给 agent.beforeToolCall；Session 安装自己的函数，构造扩展事件、调用 Runner，再把结果返回底层。一次底层调用可以分发给多个扩展处理器。
+
+不是所有会话回调都会向下传给 Agent，也不是扩展类型定义中的所有事件都由 AgentSession 直接触发。
+
+下文分别标明安装位置和执行方向。
+
+#### 扩展回调与 Agent 钩子的对应总表
+
+| 会话或扩展能力 | 底层接入 | 安装位置与连接方式 |
+| --- | --- | --- |
+| 扩展 `tool_call` | `Agent.beforeToolCall` | Session 构造时安装工具钩子，调用 emitToolCall 并返回结果。 |
+| 扩展 `tool_result` | `Agent.afterToolCall` | Session 构造时安装，扩展处理后还进行结果图片归一化。 |
+| 扩展 `turn_end` 策略 | `Agent.finishTurn` | Session 构造时安装边界钩子，提交记录并合并继续决定。 |
+| 扩展生命周期、消息与工具执行事件；Session 公开订阅 | `Agent.subscribe()` | Session 注册一个内部处理器，向上分发；公开 listeners 不逐个注册到底层。 |
+| 会话请求投影、模型路由与必要压缩 | `Agent.prepareRequest` | Session 构造时包装已有请求准备逻辑，不对应单个同名扩展事件。 |
+| 轮间压缩、提示词与工具刷新 | `Agent.prepareNextTurnWithContext` | Session 构造时包装已有准备逻辑；Agent 再适配为低层 `config.prepareNextTurn`。 |
+| 扩展上下文处理 | `Agent.transformContext` | SDK 创建 Agent 时安装，调用 `runner.emitContext`。 |
+| 隐藏工具声明、before_agent_start 指定的强制提示词 | `Agent.transformContext` | Session 在已有转换外依次追加两层包装，使用已保存的会话策略。 |
+| 扩展 `before_provider_request` | `Agent.onPayload` | SDK 创建 Agent 时安装，实际由请求实现触发。 |
+| 扩展 `after_provider_response` | `Agent.onResponse` | SDK 创建 Agent 时安装，转发响应状态和 headers。 |
+| 扩展 `provider_stream_event` | `Agent.onProviderStreamEvent` | SDK 创建 Agent 时安装，转发原始流数据和模型信息。 |
+| `session.steer()`、`followUp()` | Agent 队列及其取消息回调 | Session 调用 Agent 入队 API，`Agent.createLoopConfig` 安装 drain 回调。 |
+
+Session 的安装入口见 [`构造函数`](../packages/coding-agent/src/core/agent-session.ts:526)，SDK 安装入口见 [`new Agent`](../packages/coding-agent/src/core/sdk.ts:403)。
+
+`Agent` 再通过 `createLoopConfig` 把属性传入 `AgentLoopConfig`，通用传递机制见 2.3.8.3。
+
+#### 工具与轮次策略如何向下接入
+
+**一、工具前后钩子：转换事件和结果。**
+
+[`_installAgentToolHooks`](../packages/coding-agent/src/core/agent-session.ts:722) 直接设置：
+
+```typescript
+this.agent.beforeToolCall = (context) => this._beforeToolCall(context);
+this.agent.afterToolCall = (context) => this._afterToolCall(context);
+```
+
+执行方向为：
+
+```text
+底层准备工具调用
+  → agent.beforeToolCall
+  → Session._beforeToolCall
+  → runner.emitToolCall → 扩展 tool_call
+  → 将阻止执行等结果返回底层
+
+工具实际执行结束
+  → agent.afterToolCall
+  → Session._afterToolCall
+  → runner.emitToolResult → 扩展 tool_result
+  → 归一化结果图片 → 返回覆盖结果
+```
+
+这两个属性直接替换原钩子，不组合原实现。未知工具、参数失败、被阻止等路径是否进入 after，由底层工具执行规则决定，见 2.3.5。
+
+嵌套工具调用另通过 runToolCall 接入同一组 Session 辅助函数，并携带 parentToolCallId，不必重新启动一轮 Agent。
+
+**二、轮末边界：把会话决定转换成底层调度决定。**
+
+扩展 turn_end 返回 `{ entries?, continue? }`，而底层 finishTurn 接受的结果是 `{ action: "continue" }`、`{ action: "end" }` 或 undefined，因此需要适配：
+
+```text
+底层调用 agent.finishTurn(turn, signal)
+  → Session._dispatchTurnEndBoundary
+      → 扩展 turn_end 处理器
+      → 提交返回的会话记录草稿
+      → 检查提交后的上下文能否继续
+  → 调用原有 finishTurn
+  → 合并并返回底层决定
+```
+
+合并优先级是：原 finishTurn 返回 end 时优先结束；否则扩展有效地要求继续或原回调返回 continue，就返回 continue；其余返回 undefined，保留底层默认调度。error/aborted assistant 的决定仍受底层硬退出规则约束。
+
+因此，正常路径中的扩展 turn_end 在底层 turn_end 通知之前执行。Session 用消息标记避免随后收到同名事件时重复分发；外层失败收尾等未经过该钩子的路径，则在事件处理分支补充分发。见 [`_installAgentBoundaryHooks`](../packages/coding-agent/src/core/agent-session.ts:956)。
+
+**三、请求准备与轮间刷新：安装会话策略，而非转发同名扩展回调。**
+
+| 钩子 | Session 处理顺序 | 对原有钩子的处理 |
+| --- | --- | --- |
+| prepareRequest | 构建会话投影与可执行工具上下文 → 调用原准备函数 → 如为虚拟模型则路由 → 必要时按实际模型压缩并重新准备上下文。 | 保留原函数；压缩后的重新准备可能再次调用它。 |
+| prepareNextTurnWithContext | 从投影刷新上下文并按需压缩 → 调用原准备函数 → 刷新提示词和工具装载 → 返回下一轮状态及待追加消息。 | 优先组合原 WithContext；否则适配 Agent 上只接收 signal 的 prepareNextTurn。 |
+
+下一轮准备的最终返回以 Agent 当前状态确定 model、thinkingLevel 和工具，不能把原回调结果视为所有字段的最终值。首次请求不调用 prepareNextTurn，prepareRequest 则覆盖首次请求。
+
+例如 session_before_compact 并不直接赋给 prepareNextTurn；只有准备流程进入压缩时，才由压缩流程调用它。before_agent_start 也先在 Session 启动阶段执行，结果用于组装初始消息和保存本次提示词选项，不是 prepareRequest 的别名。
+
+源码见 [`_installAgentRequestProjection`](../packages/coding-agent/src/core/agent-session.ts:857) 和 [`_installAgentNextTurnRefresh`](../packages/coding-agent/src/core/agent-session.ts:968)。构造后直接重写 Agent 的这些属性可能覆盖会话已安装的逻辑。
+
+#### 事件如何向上传递
+
+Session 通过 `agent.subscribe(this._handleAgentEvent)` 注册自己的内部处理器，公开订阅另存于 Session 的 listeners 数组。
+
+普通底层消息事件的主路径是：
+
+```text
+底层 await emit(event)
+  → Agent.processEvents：先更新 Agent.state
+  → await Session._handleAgentEvent
+      → 必要的消息、队列预处理
+      → await 扩展事件处理
+      → 同步通知 Session 公开监听器
+      → message_end 分支将适用消息追加到 SessionManager
+```
+
+扩展 message_end 可返回同角色的替换消息；Session 原地更新完成消息对象，使 Agent 状态、后续事件和保存路径使用同一份修改。公开监听器因此能看到扩展处理后的消息，但不能仅凭收到该事件就认定对应记录已追加。
+
+上述顺序适用于这个事件处理分支。Bash、摘要、主动追加的自定义消息等有其他保存路径，不能推导成全部事件都先通知后保存。
+
+| 调用关系 | 等待语义 |
+| --- | --- |
+| Agent → Session 内部处理器 | Agent await 该处理器。 |
+| Session → 本路径的扩展处理器 | Session await Runner 分发；同名 turn_end 的策略通常已在 finishTurn 内处理。 |
+| Session → session.subscribe 的公开监听器 | 按数组顺序同步调用，不等待返回的 Promise。 |
+
+Session._emit 没有统一捕获同步监听器异常；异步监听器返回的 Promise 也不会纳入本次分发等待。两类订阅都没有返回值决策协议，但监听器仍可通过其他 API 影响运行。见 [`_handleAgentEvent`](../packages/coding-agent/src/core/agent-session.ts:1179) 和 [`subscribe`](../packages/coding-agent/src/core/agent-session.ts:1468)。
+
+Session 事件除底层事件外，还包括队列、记录追加、压缩、重试、摘要重试、Bash 输出和设置变化；agent_end 增加 willRetry，嵌套工具执行事件可带 parentToolCallId。完整字段以 AgentSessionEvent 定义为准，而非全部归入 AgentEvent。
+
+#### SDK 安装的上下文与 provider 回调
+
+标准 SDK 路径先创建 Agent，再创建 AgentSession。
+
+SDK 回调捕获 `extensionRunnerRef`，在执行时读取 current；Session 构建或重载扩展运行时时更新它。这样不必在每次重载时重新创建这些回调。
+
+| Agent 属性 | SDK 实现 | 扩展接入 |
+| --- | --- | --- |
+| transformContext | 读取当前 Runner，调用 emitContext。 | context 等请求上下文处理。 |
+| onPayload | transformProviderPayload。 | before_provider_request，可替换请求体。 |
+| onResponse | handleProviderResponse。 | after_provider_response，观察状态码与响应头。 |
+| onProviderStreamEvent | handleProviderStreamEvent。 | provider_stream_event，观察标准化前的流数据。 |
+
+Session 随后包装已有 transformContext，实际请求转换顺序为：
+
+```text
+prepareRequest 确定运行上下文
+  → SDK 安装的扩展上下文处理
+  → Session 过滤隐藏工具声明
+  → Session 应用 before_agent_start 保存的强制系统提示词
+  → convertToLlm → normalizeContext
+  → streamFunction → provider 请求回调
+```
+
+隐藏声明与强制提示词改变请求视图，不直接把转换后的数组写回会话历史。三个 provider 回调随 config/options 向下传递，由模型请求实现调用，并非 runLoop 直接分发；触发仍依赖具体实现支持。请求 headers 的扩展接入另在 SDK 请求选项构建中完成，不能等同于上述三个属性。
+
+SDK 还安装 convertToLlm 和 streamFn：前者转换 coding-agent 消息并处理图片屏蔽设置，后者经 ModelRuntime 发请求、接入缓存预热和认证；它们是执行实现，不是某个 Session 事件的直接别名。
+
+源码见 [`sdk.ts`](../packages/coding-agent/src/core/sdk.ts:373) 和 [`Session 的请求转换包装`](../packages/coding-agent/src/core/agent-session.ts:1872)。直接构造 AgentSession 并传入自建 Agent 时，不会自动获得 SDK 工厂的全部安装逻辑。
+
+#### 留在会话层的回调与宿主能力
+
+**一、会话层自己执行的策略与操作回调。**
+
+| 接口 | 执行位置与作用 |
+| --- | --- |
+| 扩展 input | 输入预处理，放行、转换或消费输入。 |
+| 扩展 before_agent_start | 运行前调整提示词构建选项、追加消息或指定完整提示词。 |
+| 扩展 agent_before_settle | 外层收尾前提交记录、检查是否还需继续，不传给 finishTurn。 |
+| 扩展 session_before_compact、session_before_tree | 压缩或树导航内部，取消操作或提供替代结果等。 |
+| 扩展 resources_discover | 扩展绑定、重载后发现技能、模板和主题路径。 |
+| prompt 的 preflightResult | 通知 handled、queued、started；started 在消息准备后、agent.prompt 前，不代表请求已发送。 |
+| executeBash 的 onChunk | 接收本次命令输出增量；Session 另发 bash_execution_update。 |
+| reload 的 beforeSessionStart | 新运行时构建后、session_start 前被 await；仅在 hasBindings 分支触发。 |
+| 扩展 ctx.compact 的 onComplete/onError | Session 绑定层把 compact Promise 结果适配成回调；session.compact 本身返回 Promise。 |
+| 工具定义的 prepareLoadout | 工具装载时同步调整声明描述和隐藏集合；不等同于工具执行前钩子。 |
+
+preflightResult、onChunk、压缩结果回调在各自调用处不被 await。会话生命周期通知还包括 session_start、session_compact、session_tree、模型与思考等级变化等，不能将每个扩展通知都视为有返回值干预的策略接口。
+
+**二、为扩展接入当前运行模式提供的操作能力。**
+
+这里的宿主是交互终端、RPC 等承载会话的应用代码。扩展可以请求确认、取消或退出，但具体如何展示界面、协调取消、关闭应用，由当前模式决定。
+
+[`bindExtensions`](../packages/coding-agent/src/core/agent-session.ts:3456) 接收：
+
+| 绑定项 | 能力与调用方向 |
+| --- | --- |
+| uiContext | 模式提供选择、确认、输入、通知等方法，供扩展通过 ctx.ui 使用。 |
+| commandContextActions | 模式提供等待空闲、新建、切换、分叉、导航、重载等命令操作。 |
+| abortHandler | 扩展请求取消时交给模式；未提供则回退到 session.abort。 |
+| shutdownHandler | 扩展请求退出时由模式处理。 |
+| onError | 接收 Runner 报告的扩展错误，由模式展示或记录。 |
+
+以取消为例：
+
+```text
+模式调用 bindExtensions({ abortHandler: handleAbort })
+  → Session 保存函数
+扩展随后调用 ctx.abort()
+  → Runner 调用 Session 绑定的 abort 实现
+  → 有宿主处理器：调用 handleAbort 后返回
+  → 没有处理器：void session.abort()
+```
+
+提供处理器后，不会再自动叠加默认取消。uiContext 和 commandContextActions 是包含多个函数的能力对象，不是单个生命周期回调。这组接口的方向是“扩展请求宿主执行操作”；扩展事件的方向则是“Session 通知或询问扩展”。它们都不需要作为 AgentLoopConfig 回调向下传递。接线见 [`_bindExtensionCore`](../packages/coding-agent/src/core/agent-session.ts:3558)。
+
+#### 两层续跑与完成边界
+
+```text
+一个底层 turn 完成
+  → finishTurn → 扩展 turn_end 策略
+  → 底层 turn_end 通知
+  → 底层根据工具、队列和决定继续，或发出 agent_end 返回
+
+Session 接回控制权
+  → 处理自动重试、压缩恢复与排队消息
+  → 必要时 agent.continue()，开启另一次底层 run
+  → 没有自动续跑时，调用 agent_before_settle
+      → 提交记录并检查继续条件
+      → 需要时再次 agent.continue()
+  → 最终分发 agent_settled
+```
+
+turn_end 经 finishTurn 影响当前底层 run；agent_before_settle 在 Session 外层决定是否再启动一次继续执行。扩展的 continue 请求仍需满足上下文可运行等条件，取消路径也会限制续跑。
+
+agent_end 只表示一次底层 run 结束，附带的 willRetry 也不能涵盖全部会话续跑来源。agent_settled 表示本次自动执行链进入最终通知阶段；扩展通知被等待，公开订阅仍不等待异步返回值。
+
+通知期间通过 prompt 或触发运行的自定义消息请求新工作，会先进入延后动作队列，待当前通知完成后执行。因此收到 agent_settled 也不应被解释为此后不会有新工作。
+
+底层监听器完成与 Agent 空闲的区别见 2.3.7，会话延后动作和等待机制见 3.5.6。
+
 ## 3.5 组件实现细节
 
 ### 3.5.1 SettingsManager：配置管理
@@ -3334,6 +3699,346 @@ AgentSession 正常记录路径仍计算结构化分段补丁；专门的请求�
 
 设计上的关键是将材料读取、结构化组装、完整文本渲染和历史差量更新分开：既能保留可重建的提示词状态，也能在运行期间更新部分内容或采用扩展指定的完整文本。
 
+
+
+<a id="agent-session-details"></a>
+
+### 3.5.6 AgentSession：会话编排与输入边界
+
+源码：[`agent-session.ts`](../packages/coding-agent/src/core/agent-session.ts)。
+
+SDK 工厂装配见 3.4；本节集中记录已讨论的实现机制。构造与 prompt 的调用关系先形成阅读框架，后续继续补充 `_startRun()`、请求准备、事件处理和扩展调用细节。
+
+#### 3.5.6.1 constructor()：建立会话运行环境
+
+入口为 [`AgentSession` 构造函数](../packages/coding-agent/src/core/agent-session.ts)。
+
+其主线是：
+
+```text
+保存组件与初始策略
+  → agent.subscribe(_handleAgentEvent)
+  → 安装六组生命周期回调
+  → _buildRuntime()
+  → 使用默认工具策略时，从历史声明恢复活动工具集合
+```
+
+##### 保存依赖与订阅事件
+
+构造函数保存 `Agent`、`SessionManager`、`SettingsManager`、`ResourceLoader`、`ModelRuntime`、工具策略等，并将工具允许名单、排除名单转为名称匹配函数。
+
+内部订阅 `agent.subscribe(this._handleAgentEvent)` 始终建立，不依赖应用是否调用 `session.subscribe()`。它连接扩展事件、公开通知、消息记录和最近 assistant 响应等会话状态。普通事件处理路径中，先交给扩展，再通知公开监听者，随后在 `message_end` 分支记录适用消息；其他类型或边界另有记录路径。完整事件处理机制留待后续专题。
+
+`_handleAgentEvent` 是值为箭头函数的实例字段，保证直接作为回调传递后，`this` 仍指向当前 AgentSession。普通方法也能实现，但需要绑定或包装；`private`、`async` 本身不会绑定 `this`。
+
+##### 安装运行时接入点
+
+安装函数此时主要设置回调，其主体在后续执行阶段运行。
+
+| 安装方法 | 接入职责 |
+| --- | --- |
+| `_installAgentToolHooks()` | 工具调用前后交给扩展，归一化结果图片。 |
+| `_installAgentNextTurnRefresh()` | 后续轮次准备时按需压缩，刷新提示词与工具集合。 |
+| `_installAgentRequestProjection()` | 每次请求前取得 SessionManager 的消息投影，处理虚拟模型路由及相应阈值检查。 |
+| `_installAgentBoundaryHooks()` | 接入底层 `finishTurn`，处理轮次边界。 |
+| `_installHiddenDeclarationsProjection()` | 从本次请求视图过滤隐藏工具声明。 |
+| `_installAgentForcedPromptProjection()` | 将强制提示词放到请求首部。 |
+
+投影是从会话记录得到本次请求视图。过滤声明、替换请求首部文本不等于直接删除或重写原始历史。回调的组合顺序与内部算法后续再展开。
+
+##### _buildRuntime() 与工具恢复
+
+`_buildRuntime()` 创建内置工具定义或采用替代工具，从 `ResourceLoader` 取得已加载扩展，创建 `ExtensionRunner`，回填共享引用，并将会话操作绑定给扩展。随后 `_refreshToolRegistry()` 合并内置、扩展和 SDK 自定义工具，应用工具策略，包装可执行工具，更新活动集合及提示词配置。
+
+扩展加载与建立 `ExtensionRunner` 是不同阶段。构造函数还不发送 `session_start`；后续 `bindExtensions()` 绑定宿主能力并发送启动事件、处理扩展资源发现。省略绑定不能等同于完整扩展启动。
+
+`usesDefaultTools` 为真时，构造函数调用 `_restoreToolsFromTranscript()`，按历史 system 消息中的声明恢复工具集合，再应用默认工具修改项。尚未注册的允许工具可暂存为 pending，实际注册时再启用；到下一次运行开始仍未注册的名称会被清理。
+
+#### 3.5.6.2 prompt()：输入分流与完整运行概览
+
+`prompt()` 不一定请求模型：可能被扩展命令处理、被输入处理器消费、加入已有运行的队列，或先登记为延后操作。
+
+```text
+prompt(text, options)
+  ├─ 正在分发 agent_settled → 延后整个调用并返回
+  ├─ 命中扩展命令 → 执行命令并返回
+  ├─ 手动压缩 / 树导航进行中 → 拒绝普通输入
+  └─ 计数保护下执行 _preparePrompt()
+       ├─ 输入已处理 → 返回
+       ├─ 已有运行 → 按 streamingBehavior 入队，或报错
+       └─ 返回运行触发信息 → _startRun()
+```
+
+##### 输入准备与消息准备
+
+`_preparePrompt()` 先执行 input 处理，再展开 skill 与 prompt template，然后判断已有运行；空闲路径再检查模型和认证。返回值是运行触发信息，尚不是最终起始消息数组。
+
+`_startRun()` 在第一次等待前同步设置 `_isAgentRunActive = true`，再调用 `_prepareRun()`。后者的执行概览为：
+
+```text
+运行前按需压缩
+  → before_agent_start
+  → 按最终模型限制处理图片
+  → 组装用户 / 自定义消息及附加上下文
+  → 准备工具集合与提示词更新消息
+```
+
+普通用户输入的起始数组顺序为：system 更新消息（有变化时）、用户消息、待发送的 nextTurn 消息、处理器返回的附加消息。图片处理在 before_agent_start 之后，使扩展更换模型时采用最终模型的限制。
+
+##### 底层执行与会话层续跑
+
+`_startRun()` 写入适用的待发消息、记录模型选择后调用 `agent.prompt(messages)`。
+
+返回后，外层仍可通过 `_handlePostAgentRun()` 处理重试、压缩恢复和排队消息，再调用 `agent.continue()`；准备结束时还会经过 `_runBeforeSettleBoundary()`。
+
+```text
+agent.prompt(messages)
+  → _handlePostAgentRun() 判断是否继续
+  → 必要时 agent.continue()，再重复判断
+  → _runBeforeSettleBoundary() 判断是否还能结束
+  → finally 清理并 await _emitAgentSettled()
+```
+
+例如一次请求失败产生 `agent_end` 后，会话层仍可能等待重试并重新执行。
+
+因此底层 `agent_end` 不等于整个 `session.prompt()` 已完成。扩展边界如何主动干预继续或终止，留待后续研究。
+
+`_prepareRun()` 失败有独立的清理路径：复位活动标记、写入适用的待发消息并尝试唤醒等待者，然后抛错；它不进入后段执行的 finally，也不发送 agent_settled。
+
+| prompt 分支 | 本次调用等待到哪里 |
+| --- | --- |
+| 扩展命令或 input 已处理 | 对应处理完成。 |
+| 加入当前运行队列 | 入队完成，不等待该消息执行。 |
+| 启动新运行 | 底层执行、外层续跑及收尾流程，包括正常执行到的延后操作。 |
+| 结束通知期间登记延后操作 | 登记后返回，不等待延后输入执行。 |
+
+#### 3.5.6.3 并发输入的状态判断与保护边界
+
+本专题只讨论输入的拒绝、入队、延后及上下文保护，不展开回调主动决定终止运行的逻辑。
+
+##### 状态字段与三类队列
+
+| 字段 | 作用与新输入行为 |
+| --- | --- |
+| `_isAgentRunActive` | 从运行准备起覆盖执行、重试和自动续跑。`isStreaming` 直接返回它；运行中输入需指定 steer / followUp，否则报错。 |
+| `_isEmittingAgentSettled` | 正在分发结束通知，将新 prompt 整体延后，详见 3.5.6.5。 |
+| `_compactionAbortController` | 手动压缩状态，存在时拒绝普通 prompt。 |
+| `_branchSummaryAbortController` | 树导航操作的状态，包括可能的分支摘要阶段，存在时拒绝普通 prompt。 |
+| `_autoCompactionAbortController` | 自动压缩状态，不在 prompt 的直接拒绝条件中；正常运行内的自动压缩仍由活动运行标记接收新输入入队。 |
+| `_promptPreflightCount` | 预处理调用数量，用于阻止树导航，不拦截其他 prompt。 |
+
+这些字段各自保护特定阶段。扩展命令在手动压缩检查之前处理；`_isEmittingAgentSettled` 在命令处理之前检查。
+
+| 队列 | 内容与用途 |
+| --- | --- |
+| `_deferredSettledActions` | 尚未调用的异步函数，结束通知后重新执行完整输入调用。 |
+| `_steeringMessages`、`_followUpMessages` | 会话层维护的待交付用户消息文本，用于显示和 queue_update 通知。 |
+| 底层 Agent 的 steer / followUp 队列 | 真正交给 Agent 循环读取的 AgentMessage。 |
+
+`_queueSteer()` / `_queueFollowUp()` 同时维护展示数组并向底层队列提交消息。展示数组本身不驱动模型循环。
+
+##### _promptPreflightCount：保护预处理期间的上下文
+
+```typescript
+this._promptPreflightCount++;
+try {
+    trigger = await this._preparePrompt(text, options);
+} finally {
+    this._promptPreflightCount--;
+}
+```
+
+它不是累计调用数，也不是排队消息数。finally 保证成功、提前返回或抛错都减少计数。
+
+`navigateTree()` 检查 `isStreaming || _promptPreflightCount > 0`，防止输入正在等待异步处理或认证时，另一个操作切换当前分支。
+
+```text
+输入准备开始：count = 1，尚未有活动运行
+  → 异步等待期间，树导航被 count 阻止
+输入准备完成：count 减少
+  → 同步进入 _startRun()，活动运行标记接替保护
+```
+
+计数能覆盖多个重叠的预处理：A 开始为 1，B 开始为 2，A 完成为 1，直到 B 完成才为 0；布尔值无法表达这一点。
+
+不过它不把预处理串行化。两个 prompt 可能都在空闲时通过 isStreaming 检查，再等待异步认证，随后都返回启动信息；`_startRun()` 入口也没有再次进行互斥检查。底层 Agent 的 `activeRun` 会拒绝重叠执行，但不能据此声称会话层会自动将任意交错转换为排队。
+
+这里的状态检查不是一把覆盖整个 prompt 的锁。
+
+#### 3.5.6.4 preflightResult：输入分派结果通知
+
+[`PromptOptions`](../packages/coding-agent/src/core/agent-session.ts) 中定义：
+
+```typescript
+preflightResult?: (disposition: PromptDisposition) => void;
+```
+
+| 结果 | 含义与通知时机 |
+| --- | --- |
+| `handled` | 扩展命令或 input 处理器已经消费输入，对应处理完成后通知。 |
+| `queued` | 已加入当前运行的 steer / followUp 队列，入队后通知。 |
+| `started` | 起始消息准备完成、即将调用底层 agent.prompt；不表示模型已经响应。 |
+
+主要使用者是 [`rpc-mode.ts`](../packages/coding-agent/src/modes/rpc/rpc-mode.ts)。新运行的 session.prompt 通常要等执行与收尾结束才返回，而 RPC 需要先答复“提交成功及处理去向”，再通过事件报告执行进度。RPC 将此回调转换为 prompt 成功响应；通知前抛错则发送失败响应。
+
+`_promptPreflightCount` 是内部上下文保护，preflightResult 是对外通知，两者不一一对应。计数在 `_preparePrompt()` 结束时减少，而 started 要等随后 `_prepareRun()` 完成才发送。延后登记时不会立即通知，稍后重新处理输入时才走相应分支；登记成功不代表最终接受。
+
+它不参与会话决策：返回类型是 void，调用方返回值不被读取，也不等待异步返回；不传回调不改变正常分流。但它被同步调用且没有单独隔离异常，回调抛错或主动操作会话仍可能影响流程。handled 只表示输入被处理，不保证扩展命令自己的业务执行成功。
+
+#### 3.5.6.5 agent_settled：结束通知与延后启动机制
+
+##### 事件含义与运行边界
+
+```typescript
+{ type: "agent_settled"; aborted: boolean }
+```
+
+agent_settled 表示本次会话运行结束了执行和自动续跑，进入结束通知阶段。
+
+它不表示执行成功；aborted 反映是否请求取消本次会话运行，false 仍可能对应错误结束。
+
+| 事件 | 所属层与边界 |
+| --- | --- |
+| `agent_end` | 底层 Agent 的一次运行结束，外层可能继续重试或恢复。 |
+| `agent_before_settle` | 会话准备结束前的扩展边界，仍可能决定继续。 |
+| `agent_settled` | 会话层已结束本次执行，正在通知相关处理器。处理器仍能提交下一次输入。 |
+
+```text
+session.prompt(A)
+  → 请求失败 → agent_end
+  → 会话层准备重试 → agent.continue()
+  → 请求成功 → agent_end
+  → 不再续跑
+  → agent_settled
+```
+
+事件本身不是一个持续状态；`_isEmittingAgentSettled` 只标记正在分发这个事件的短暂阶段。
+
+##### 处理器在哪里注册、在哪里执行
+
+有两条路径，源码中的“处理器”不是框架固定提交下一项任务的逻辑，而是扩展或应用自行注册的函数。
+
+| 路径 | 注册与存储 | 执行 |
+| --- | --- | --- |
+| 扩展 | `pi.on("agent_settled", handler)`；loader 将函数存入扩展 handlers 表。 | `ExtensionRunner.emit()` 按事件取处理器并依次 await handler(event, ctx)。 |
+| SDK 公开监听 | `session.subscribe(listener)`；存入 `_eventListeners`，监听者自行检查 event.type。 | `_emit()` 同步依次调用，不等待监听者返回的 Promise。 |
+
+注册实现在 [`extensions/loader.ts`](../packages/coding-agent/src/core/extensions/loader.ts)，扩展执行在 [`extensions/runner.ts`](../packages/coding-agent/src/core/extensions/runner.ts)。
+
+扩展处理器通常通过 `pi.sendUserMessage()` 间接提交输入：
+
+```text
+pi.sendUserMessage(content)
+  → runtime 绑定函数
+  → AgentSession.sendUserMessage()
+  → AgentSession.prompt()
+```
+
+扩展 API 的 `pi.sendUserMessage` 返回 void，runtime 将异步错误交给扩展错误处理。
+
+SDK 公开监听者持有 session，可直接调用 prompt。
+
+两条路径都可能请求启动下一次运行；若每次结束都无条件提交新输入，就会持续触发新运行，应用需自行控制提交条件。
+
+##### 标记的读写与保护目标
+
+```typescript
+private _isEmittingAgentSettled = false;
+private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
+```
+
+标记只有初始化、进入通知前置 true、通知 finally 中复位 false 三处设置。
+
+`_emitAgentSettled()` 先通知缓存预热组件，再将 `_isAgentRunActive` 设为 false，然后开启标记：
+
+```text
+_isAgentRunActive = false
+_isEmittingAgentSettled = true
+  → await 扩展 agent_settled 处理器
+  → 同步通知公开监听者
+finally: _isEmittingAgentSettled = false
+  → 执行延后操作
+```
+
+标记覆盖异步扩展通知的等待期间，所以外部恰好到达的用户输入也受影响。
+
+它**不区分用户输入与回调输入，不提供来源隔离**；保护的是结束通知与新运行之间的顺序。
+
+例如没有延后机制时，A 的第一个结束处理器启动并等待 B，B 又分发结束通知，A 的后续监听者可能先收到 B 的结束，再收到 A 的结束。即使处理器不等待，也可能在 A 通知完成前读到 B 正在改变的会话状态。这是这里所说的重入：上一轮通知尚未结束，同一套运行流程就再次进入。
+
+正常执行中则不同：当前运行仍能接收 steer / followUp 消息，因此不应在 `_startRun()` 开始就设置此标记，否则补充输入会被整体拖到运行结束后，无法进入当前循环。
+
+**入口最先检查它，是为了延后完整调用**，包括可能执行并修改会话的扩展命令。等通知结束后重新进入 prompt，再按当时状态处理命令、压缩限制和输入检查；它不是提前接受输入，也不是冻结整个会话的所有操作。
+
+##### 延后操作的两个登记入口
+
+prompt 开头登记：
+
+```typescript
+if (this._isEmittingAgentSettled) {
+    this._deferredSettledActions.push(async () => await this.prompt(text, options));
+    return;
+}
+```
+
+`sendCustomMessage` 在准备触发新运行的分支也检查同一标记，登记一个重新调用自身的函数。deliverAs 为 nextTurn、无需触发运行的追加等路径另有处理，不能概括为所有自定义消息都延后。
+
+数组保存的是尚未执行的闭包，不是已开始执行的 Promise；调用 action() 才重新执行原方法。捕获的是参数引用，不是参数的深拷贝。readonly 只禁止给字段重新赋数组，不禁止 push 或 splice。
+
+##### 取走批次并顺序执行
+
+通知结束、标记复位后，代码执行：
+
+```typescript
+const deferred = this._deferredSettledActions.splice(0);
+if (deferred.length > 0) {
+    try {
+        for (const action of deferred) await action();
+    } finally {
+        this._resolveIdleWaitIfIdle();
+    }
+    return;
+}
+this._resolveIdleWaitIfIdle();
+```
+
+splice(0) 同时取走当前批次、清空共享数组。执行其中某项可能启动新运行，新运行结束又进入 `_emitAgentSettled()`；清空后，这个嵌套收尾不会再次看到旧批次，只处理新登记的操作。
+
+当前批次逐项 await。例如 A 的通知期间，A1、A2、A3 三个处理器提交输入，外部 B 在 A1、A2 之间登记，则取出的顺序为：
+
+```text
+[prompt(A1-msg), prompt(B), prompt(A2-msg), prompt(A3-msg)]
+
+A 的全部通知完成
+  → A1-msg 完整执行并收尾
+  → B 完整执行并收尾
+  → A2-msg 完整执行并收尾
+  → A3-msg 完整执行并收尾
+  → A 原本的 _emitAgentSettled() 返回
+```
+
+这里假设没有异常、取消或其他输入干扰，且每项正常启动运行。B 的位置取决于实际调用时刻；外部事件不能插入一段同步 JavaScript 调用栈，只能在异步交接等机会执行。因此不能仅凭“同时到达”预设 B 的位置。
+
+这些操作没有进入 A 的底层消息队列，而是稍后逐一重新执行 prompt。不过它不是全局先进先出调度器：若 A1-msg 的结束通知登记 X，X 在 A1-msg 的收尾中执行，之后才轮到 B，顺序可以是 A1-msg → X → B。
+
+##### 返回、空闲判断与异常边界
+
+通知中的 prompt 登记后立即返回，这是避免循环等待所必需的：
+
+```text
+当前通知等待处理器结束
+  → 若处理器等待延后运行完成
+  → 延后运行又等待当前通知结束才启动
+  → 形成循环等待
+```
+
+所以在通知期间调用 await session.prompt(...)，只等到登记完成。原先启动 A 的 prompt 则沿 `_startRun()` 的 finally 等待 `_emitAgentSettled()`，后者会等待正常执行到的延后批次，因此 A 的返回还可能包含后续任务耗时。
+
+isIdle 的实际条件是 `!_isAgentRunActive && !isCompacting`，不包含正在通知标记、预处理计数或延后数组。通知开始时可以已经为 true；此时新调用 waitForIdle 可能立即返回。此前已经挂起的空闲等待者会在相关清理点尝试唤醒，但嵌套运行也有自己的唤醒点，不能将 waitForIdle 当作所有通知与后续批次全部完成的屏障。
+
+通知 finally 保证标记复位，不保证异常后仍执行延后批次。ExtensionRunner 通常捕获单个扩展处理器错误并报告；公开 `_emit()` 没有逐个隔离异常，监听者同步抛错会跳过后面的通知及批次执行。延后批次同样没有逐项 catch：某项抛错后，剩余项不会继续，取走的剩余项也不会自动放回；finally 仍尝试唤醒空闲等待者。
+
+这套机制解决的是结束通知期间特定启动入口的重入，不提供全部会话操作互斥、全局任务调度或失败任务重试保证。
 
 
 ------
